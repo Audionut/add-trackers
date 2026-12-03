@@ -20,6 +20,8 @@ Then run from PowerShell:
 Each JSON result contains the site, torrent ID, name, folder, a filename only for
 single-file torrents, the details URL, and the matching
 ``[url=...][img...]...[/img][/url]`` blocks concatenated in source order.
+When Upload Assistant language flags can be replaced, the result also contains
+the full description with UNIT3D flag URLs.
 Sites with a nonstandard endpoint can set ``api_path`` in their config entry.
 """
 
@@ -38,12 +40,95 @@ import requests
 
 
 DEFAULT_API_PATH = "/api/torrents/filter"
+PTPIMG_URL = r"https?://(?:www\.)?ptpimg\.me/[^\s<>\"'\[\]]+"
+IMAGE_TAG_START = r"\[img(?:[=\s][^\]]*)?\]\s*"
 PTPIMG_BBCODE = re.compile(
-    r"\[url=https?://(?:www\.)?ptpimg\.me/[^\s<>\"'\[\]]+\]"
-    r"\s*\[img(?:[=\s][^\]]*)?\]\s*"
-    r"https?://(?:www\.)?ptpimg\.me/[^\s<>\"'\[\]]+\s*\[/img\]\s*\[/url\]",
+    rf"\[url=(?P<link>{PTPIMG_URL})\]\s*{IMAGE_TAG_START}"
+    rf"(?P<image>{PTPIMG_URL})\s*\[/img\]\s*\[/url\]",
     re.IGNORECASE,
 )
+PTPIMG_BBCODE_URLS = re.compile(
+    rf"(?<=\[url=)(?P<link>{PTPIMG_URL})(?=\])"
+    rf"|(?P<opening>{IMAGE_TAG_START})(?P<image>{PTPIMG_URL})(?=\s*\[/img\])",
+    re.IGNORECASE,
+)
+# Upload Assistant LANGUAGE_CODE_MAP (c3ec850) to UNIT3D public/img/flags (0bd49f7).
+UNIT3D_FLAGS = {
+    "/02e17w.png": "my",
+    "/082090.png": "se",
+    "/0p1tli.png": "kh",
+    "/11350x.png": "mx",  # UNIT3D's Latin American Spanish flag.
+    "/19t9rv.png": "ba",
+    "/1t11u4.png": "no",
+    "/2139p2.png": "rs",
+    "/2fw03g.png": "nz",
+    "/2g5lva.png": "mk",
+    "/2tvwgn.png": "kr",
+    "/320pa6.png": "so",
+    "/336unh.png": "kg",
+    "/38ru43.png": "th",
+    "/3x2y1b.png": "lv",
+    "/40o553.png": "is",
+    "/52x189.png": "lu",
+    "/56e7y5.png": "bt",
+    "/5g8i9u.png": "ae",
+    "/5j1a7q.png": "pt",
+    "/5jw1jp.png": "il",
+    "/5m75n3.png": "cz",
+    "/5yd3sp.png": "np",
+    "/61yp81.png": "si",
+    "/6nmwpx.png": "nl",
+    "/70994n.png": "sk",
+    "/71x9mk.png": "ie",
+    "/7teg09.png": "za",
+    "/89854s.png": "uz",
+    "/8nt3zq.png": "ws",
+    "/9d3z9w.png": "ph",
+    "/9l34il.png": "ng",
+    "/a9w539.png": "gb",  # Shared by English (GB) and Welsh.
+    "/ao762a.png": "it",
+    "/b444z8.png": "lt",
+    "/d0l479.png": "in",  # Shared Indian flag.
+    "/d8fp6k.png": "ua",
+    "/dw8d04.png": "de",
+    "/ea3yv3.png": "cn",
+    "/ei4s6u.png": "can-qc",
+    "/f00c8u.png": "id",
+    "/f64wlp.png": "ht",
+    "/fr4aj7.png": "hu",
+    "/g290wo.png": "iq",  # Regional approximation for Kurdish.
+    "/g4jg39.png": "tr",
+    "/h3rbe0.png": "az",
+    "/i0y103.png": "ir",
+    "/i9pt6k.png": "af",  # Pashto choice for the shared Afrikaans/Pashto URL.
+    "/ine2fd.png": "us",
+    "/iushg1.png": "by",
+    "/jq996n.png": "bd",
+    "/m35c41.png": "dk",
+    "/m73uwa.png": "pl",
+    "/m7mfoi.png": "fr",
+    "/n3nan1.png": "la",
+    "/n5120r.png": "mg",
+    "/o1amm3.png": "jp",
+    "/p4354c.png": "fi",
+    "/p8sgla.png": "br",
+    "/pp412q.png": "ge",
+    "/px1u3e.png": "gr",
+    "/qnuya2.png": "vn",
+    "/rxi533.png": "hr",
+    "/sfhik8.png": "al",
+    "/tq1h8b.png": "kz",
+    "/ua46c2.png": "mt",
+    "/un9dc6.png": "bg",
+    "/ux94x0.png": "ro",
+    "/v33j64.png": "ru",
+    "/v4h5bf.png": "es-ct",
+    "/xj51b9.png": "es",  # The original Spanish flag, also used for Basque and Galician.
+    "/z23gg5.png": "pk",
+    "/z25pmk.png": "ee",
+    "/z2h682.png": "mn",
+    "/zm816y.png": "am",  # Armenian choice for the shared Amharic/Armenian URL.
+}
 
 
 class Unit3dError(RuntimeError):
@@ -68,7 +153,7 @@ class Site:
 
 @dataclass(frozen=True)
 class Match:
-    """A matching torrent and its complete ptpimg description BBCode."""
+    """A torrent with PTPImg screenshots or Upload Assistant flags."""
 
     site: str
     torrent_id: str
@@ -77,6 +162,7 @@ class Match:
     description_bbcode: str
     folder: str | None = None
     file_names: tuple[str, ...] = ()
+    description_with_unit3d_flags: str | None = None
 
 
 def torrent_file_names(attributes: dict[str, Any]) -> tuple[str, ...]:
@@ -254,13 +340,27 @@ def iter_api_records(
         params = base_params | paging
 
 
+def replace_language_flags(description: str) -> str | None:
+    """Return the description with UNIT3D flag URLs if any were replaced."""
+
+    def replace_url(match: re.Match[str]) -> str:
+        url = match["link"] or match["image"]
+        flag = UNIT3D_FLAGS.get(urlparse(url).path)
+        if flag is None:
+            return match[0]
+        return f"{match['opening'] or ''}/img/flags/{flag}.png"
+
+    updated = PTPIMG_BBCODE_URLS.sub(replace_url, description)
+    return updated if updated != description else None
+
+
 def iter_matches(
     session: requests.Session,
     site: Site,
     uploader: str,
     timeout: float = 30,
 ) -> Iterator[Match]:
-    """Yield unique torrents containing linked ptpimg image BBCode.
+    """Yield unique torrents containing linked PTPImg screenshots or flags.
 
     Duplicate records are suppressed by torrent ID within the site scan.
 
@@ -276,12 +376,16 @@ def iter_matches(
             raise Unit3dError(f"{site.name}: torrent record is missing attributes")
 
         description = attributes.get("description")
-        description_bbcode = (
-            "".join(match.group(0) for match in PTPIMG_BBCODE.finditer(description))
-            if isinstance(description, str)
-            else ""
+        if not isinstance(description, str):
+            continue
+        description_bbcode = "".join(
+            block.group(0)
+            for block in PTPIMG_BBCODE.finditer(description)
+            if urlparse(block["image"]).path not in UNIT3D_FLAGS
+            if urlparse(block["link"]).path not in UNIT3D_FLAGS
         )
-        if not description_bbcode:
+        description_with_unit3d_flags = replace_language_flags(description)
+        if not description_bbcode and description_with_unit3d_flags is None:
             continue
 
         raw_id = record.get("id") or attributes.get("id") or attributes.get("torrent_id")
@@ -308,6 +412,7 @@ def iter_matches(
             description_bbcode=description_bbcode,
             folder=folder,
             file_names=torrent_file_names(attributes),
+            description_with_unit3d_flags=description_with_unit3d_flags,
         )
 
 
@@ -333,8 +438,9 @@ def save_matches(path: Path, matches: list[Match]) -> None:
         Unit3dError: If the output file cannot be written.
     """
 
-    payload = [
-        {
+    payload = []
+    for match in matches:
+        item = {
             "site": match.site,
             "torrent_id": match.torrent_id,
             "name": match.name,
@@ -343,8 +449,9 @@ def save_matches(path: Path, matches: list[Match]) -> None:
             "details_url": match.details_url,
             "description_bbcode": match.description_bbcode,
         }
-        for match in matches
-    ]
+        if match.description_with_unit3d_flags is not None:
+            item["description_with_unit3d_flags"] = match.description_with_unit3d_flags
+        payload.append(item)
     try:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except OSError as error:

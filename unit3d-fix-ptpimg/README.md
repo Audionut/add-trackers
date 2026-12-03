@@ -1,8 +1,9 @@
 # UNIT3D PTPImg replacement tools
 
 These scripts find torrents whose descriptions contain linked `ptpimg.me`
-images, match those torrents to content in a qBittorrent client exposed through
-qui, and capture replacement screenshots for the matched files.
+screenshots or Upload Assistant language flags. The collector prepares flag
+replacements and the remaining scripts match screenshots to media in qui and
+capture replacements.
 
 Use a recent version of qBitTorrent for the better torrent comment handling,
 so that matching torrents from other sites can have their urls pulled.
@@ -130,11 +131,21 @@ The API token is sent as a Bearer authorization header. The script follows all
 `page` or `cursor` results and reapplies the uploader and description filters on
 every request.
 
-Only complete linked image blocks are retained:
+For screenshot replacement, the collector retains complete linked image blocks:
 
 ```bbcode
 [url=https://ptpimg.me/abc123.png][img=350]https://ptpimg.me/abc123.png[/img][/url]
 ```
+
+When a description contains Upload Assistant flags, `description_with_unit3d_flags`
+contains the full description with their URLs replaced by `/img/flags/*.png`
+paths. Use that field as the updated description. Existing BBCode and screenshot
+URLs are preserved. Shared URLs use a single best-effort flag. The Kurdish image
+uses UNIT3D's Iraq flag as a regional approximation. [Upload Assistant language flag map](https://github.com/Audionut/Upload-Assistant/blob/c3ec850a5b4442740527177d848bd40b1c98d8ae/src/trackers/COMMON.py#L833)
+
+Flag-only torrents have an empty `description_bbcode` and need no qui lookup or
+screenshot capture. For mixed torrents, `description_bbcode` contains the
+screenshot blocks in their original order for the next stage.
 
 Example output:
 

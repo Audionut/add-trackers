@@ -177,6 +177,8 @@ def load_source_groups(path: Path) -> list[dict[str, Any]]:
             "details_url": required_string(item, "details_url", context),
         }
         description_bbcode = item.get("description_bbcode")
+        if description_bbcode == "":
+            continue
         if isinstance(description_bbcode, str):
             source["description_bbcode"] = description_bbcode
         folder = item.get("folder")
