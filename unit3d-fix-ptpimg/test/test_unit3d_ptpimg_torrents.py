@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -366,6 +367,84 @@ class Unit3dPtpimgTorrentsTest(unittest.TestCase):
         )
         self.assertEqual(result["description_with_unit3d_flags"], expected_description)
         self.assertEqual(bbcode_content, expected_description)
+
+    def test_ua_all_uses_sql_and_exports_only_flag_fixes(self) -> None:
+        english = "https://ptpimg.me/ine2fd.png"
+        bulgarian = "https://ptpimg.me/un9dc6.png"
+        screenshot = "[url=https://ptpimg.me/shot.png][img]https://ptpimg.me/shot.png[/img][/url]"
+        entries = [
+            {
+                "id": torrent_id,
+                "attributes": {
+                    "name": f"Torrent {torrent_id}",
+                    "description": description,
+                },
+            }
+            for torrent_id, description in [
+                ("1", f"[img]{english}[/img]\n{screenshot}"),
+                ("2", screenshot),
+                ("3", f"[img]{bulgarian}[/img]"),
+            ]
+        ]
+        session = FakeSession(
+            [
+                {
+                    "data": entries[:2],
+                    "links": {
+                        "next": "https://aither.cc/api/torrents/filter?cursor=next"
+                    },
+                },
+                {"data": entries[2:]},
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "results.json"
+            argv = ["collector", "config.json", "--ua=all", "--output", str(output)]
+            with (
+                patch.object(sys, "argv", argv),
+                patch(
+                    "unit3d_ptpimg_torrents.load_sites",
+                    return_value=[Site("Aither", "https://aither.cc", "test")],
+                ),
+                patch(
+                    "unit3d_ptpimg_torrents.requests.Session",
+                    return_value=nullcontext(session),
+                ),
+                patch("unit3d_ptpimg_torrents.sleep"),
+                redirect_stderr(StringIO()),
+            ):
+                self.assertEqual(main(), 0)
+            first, second = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(load_source_groups(output), [])
+
+        description_filter = session.calls[0][1]["description"]
+        self.assertTrue(
+            description_filter.startswith("/") and description_filter.endswith("/")
+        )
+        pattern = re.compile(description_filter[1:-1])
+        self.assertIsNotNone(pattern.search(f"[img]{english}[/img]"))
+        self.assertIsNotNone(pattern.search(f"[url={bulgarian}]Flag[/url]"))
+        self.assertIsNone(pattern.search(screenshot))
+        self.assertEqual(
+            [params for _, params, _ in session.calls],
+            [
+                {"description": description_filter, "driver": "sql", "perPage": "100"},
+                {
+                    "description": description_filter,
+                    "driver": "sql",
+                    "perPage": "100",
+                    "cursor": "next",
+                },
+            ],
+        )
+        self.assertEqual(
+            first["description_with_unit3d_flags"],
+            f"[img]/img/flags/us.png[/img]\n{screenshot}",
+        )
+        self.assertEqual(
+            second["description_with_unit3d_flags"], "[img]/img/flags/bg.png[/img]"
+        )
 
     def test_caps_pages_per_site_and_paces_requests_across_sites(self) -> None:
         now = 0.0

@@ -197,6 +197,15 @@ Language names are case-insensitive. Quote names containing spaces, such as
 `--ua="english (gb)"`. Names that share a flag URL match the same descriptions.
 Add `--uploader` to restrict the language search to one uploader.
 
+Use `--ua=all` to search for any of the 74 Upload Assistant flag URLs in a
+single SQL regex filter. This sends `driver=sql`, which upstream UNIT3D
+permits for moderator and editor accounts. It exports revised descriptions
+and skips screenshot extraction, just like a single-language search.
+
+```powershell
+py .\unit3d-fix-ptpimg\unit3d_ptpimg_torrents.py .\config.unit3d.json --ua=all --site Aither -pages 2 --output .\ua_flag_descriptions.json
+```
+
 ## 2. Match the results to torrents in qui
 
 Run the matcher:

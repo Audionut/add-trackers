@@ -167,6 +167,11 @@ UA_FLAG_FILENAMES = {
     for path, (_, *languages) in UPLOAD_ASSISTANT_FLAGS.items()
     for language in languages
 }
+UA_FLAG_SQL_FILTER = (
+    r"/(?i)https?:\/\/(?:www\.)?ptpimg\.me\/(?:"
+    + "|".join(re.escape(path.removeprefix("/")) for path in UPLOAD_ASSISTANT_FLAGS)
+    + r")(?=[\s\[\]?#]|$)/"
+)
 
 
 class Unit3dError(RuntimeError):
@@ -345,6 +350,7 @@ def iter_api_records(
     timeout: float,
     *,
     description_filter: str = "ptpimg",
+    use_sql: bool = False,
     report_progress: bool = False,
     page_limit: int | None = None,
     wait_for_request: Callable[[], None] | None = None,
@@ -358,6 +364,8 @@ def iter_api_records(
     """
 
     base_params = {"description": description_filter, "perPage": "100"}
+    if use_sql:
+        base_params["driver"] = "sql"
     if uploader is not None:
         base_params["uploader"] = uploader
     params = dict(base_params)
@@ -430,13 +438,14 @@ def iter_matches(
     timeout: float = 30,
     *,
     flag_filename: str | None = None,
+    all_ua_flags: bool = False,
     page_limit: int | None = None,
     wait_for_request: Callable[[], None] | None = None,
 ) -> Iterator[Match]:
     """Yield unique torrents containing linked PTPImg screenshots or flags.
 
-    A flag filename limits results to descriptions containing that flag and
-    disables screenshot extraction.
+    Flag searches disable screenshot extraction. The all-flags search uses SQL
+    to find descriptions containing any recognized Upload Assistant flag.
     Duplicate records are suppressed by torrent ID within the site scan.
 
     Raises:
@@ -445,14 +454,19 @@ def iter_matches(
 
     seen_ids: set[str] = set()
     required_flag_path = f"/{flag_filename}" if flag_filename is not None else None
+    flags_only = all_ua_flags or flag_filename is not None
+    description_filter = (
+        UA_FLAG_SQL_FILTER if all_ua_flags else flag_filename or "ptpimg"
+    )
 
     for record in iter_api_records(
         session,
         site,
         uploader,
         timeout,
-        description_filter=flag_filename or "ptpimg",
-        report_progress=flag_filename is not None,
+        description_filter=description_filter,
+        use_sql=all_ua_flags,
+        report_progress=flags_only,
         page_limit=page_limit,
         wait_for_request=wait_for_request,
     ):
@@ -462,9 +476,14 @@ def iter_matches(
 
         description = attributes.get("description")
         if not isinstance(description, str):
+            if all_ua_flags:
+                raise Unit3dError(
+                    f"{site.name}: SQL search returned a torrent without a description. "
+                    "Check that the site supports driver=sql and the API token has access."
+                )
             continue
         description_bbcode = ""
-        if flag_filename is None:
+        if not flags_only:
             description_bbcode = "".join(
                 block.group(0)
                 for block in PTPIMG_BBCODE.finditer(description)
@@ -586,7 +605,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ua",
         metavar="LANGUAGE",
-        help="Search for one Upload Assistant flag and export description fixes only",
+        help="Export fixes for one Upload Assistant language, or use all for SQL search",
     )
     parser.add_argument(
         "--site",
@@ -610,9 +629,12 @@ def parse_args() -> argparse.Namespace:
     if args.page_limit is not None and args.page_limit < 1:
         parser.error("-pages must be at least 1")
     args.flag_filename = None
+    args.all_ua_flags = False
     if args.ua is not None:
-        args.flag_filename = UA_FLAG_FILENAMES.get(args.ua.strip().casefold())
-        if args.flag_filename is None:
+        language = args.ua.strip().casefold()
+        args.all_ua_flags = language == "all"
+        args.flag_filename = UA_FLAG_FILENAMES.get(language)
+        if args.flag_filename is None and not args.all_ua_flags:
             parser.error(f"--ua: unknown Upload Assistant language {args.ua!r}")
     elif args.uploader is None:
         parser.error("provide --uploader or --ua")
@@ -643,7 +665,9 @@ def main() -> int:
 
     failed = False
     matches: list[Match] = []
-    flag_filename = args.flag_filename
+    flag_search = (
+        "any Upload Assistant flag (SQL)" if args.all_ua_flags else args.flag_filename
+    )
     next_request_at = monotonic()
 
     def wait_for_request() -> None:
@@ -655,9 +679,9 @@ def main() -> int:
 
     for index, site in enumerate(sites, start=1):
         previous_matches = len(matches)
-        if flag_filename is not None:
+        if flag_search is not None:
             print(
-                f"[{index}/{len(sites)}] {site.name}: searching descriptions for {flag_filename}",
+                f"[{index}/{len(sites)}] {site.name}: searching descriptions for {flag_search}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -675,7 +699,8 @@ def main() -> int:
                         session,
                         site,
                         args.uploader,
-                        flag_filename=flag_filename,
+                        flag_filename=args.flag_filename,
+                        all_ua_flags=args.all_ua_flags,
                         page_limit=args.page_limit,
                         wait_for_request=wait_for_request,
                     )
@@ -683,7 +708,7 @@ def main() -> int:
         except Unit3dError as error:
             failed = True
             print(f"Error: {error}", file=sys.stderr)
-        if flag_filename is not None:
+        if flag_search is not None:
             print(
                 f"{site.name}: prepared {len(matches) - previous_matches} description updates",
                 file=sys.stderr,
