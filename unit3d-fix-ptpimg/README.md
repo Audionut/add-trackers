@@ -129,7 +129,9 @@ perPage=100
 
 The API token is sent as a Bearer authorization header. The script follows all
 `page` or `cursor` results and reapplies the uploader and description filters on
-every request.
+every request. Requests start at least two seconds apart across all configured
+sites. Use `-pages COUNT` to scan at most that many pages per site. Use
+`--site NAME` to scan one configured site by name, regardless of capitalization.
 
 For screenshot replacement, the collector retains complete linked image blocks:
 
@@ -139,9 +141,14 @@ For screenshot replacement, the collector retains complete linked image blocks:
 
 When a description contains Upload Assistant flags, `description_with_unit3d_flags`
 contains the full description with their URLs replaced by `/img/flags/*.png`
-paths. Use that field as the updated description. Existing BBCode and screenshot
-URLs are preserved. Shared URLs use a single best-effort flag. The Kurdish image
-uses UNIT3D's Iraq flag as a regional approximation. [Upload Assistant language flag map](https://github.com/Audionut/Upload-Assistant/blob/c3ec850a5b4442740527177d848bd40b1c98d8ae/src/trackers/COMMON.py#L833)
+paths. Open the `.bbcode` file listed in `updated_description_file` to copy the
+revised description with its line breaks. The path is relative to the results
+JSON. Each run writes its files to a fresh `unit3d_bbcode_*` folder beside the
+JSON and prints that folder on completion. Inside it, files are grouped by the
+configured site name and named by torrent ID, such as `Aither/522524.bbcode`.
+Existing BBCode and screenshot URLs are preserved. Shared URLs use a single
+best-effort flag. The Kurdish image uses UNIT3D's Iraq flag as a regional
+approximation. [Upload Assistant language flag map](https://github.com/Audionut/Upload-Assistant/blob/c3ec850a5b4442740527177d848bd40b1c98d8ae/src/trackers/COMMON.py#L833)
 
 Flag-only torrents have an empty `description_bbcode` and need no qui lookup or
 screenshot capture. For mixed torrents, `description_bbcode` contains the
@@ -168,6 +175,27 @@ Example output:
 `file_names` contains a value only when UNIT3D reports one root-level file and
 no torrent folder. Multi-file torrents and disc structures use an empty array,
 preventing large file listings from being copied into the output.
+
+### Export flag replacements by language
+
+Use `--ua` to find descriptions containing the PTPImg flag for an Upload
+Assistant language and export the revised descriptions.
+
+```powershell
+py .\unit3d-fix-ptpimg\unit3d_ptpimg_torrents.py .\config.unit3d.json --ua=english --site Aither -pages 2 --output .\english_flag_descriptions.json
+```
+
+This scans the first two pages for `ine2fd.png` on the configured site named
+`Aither` and checks that each result contains that PTPImg flag. Each result's
+`description_with_unit3d_flags` replaces all recognized Upload Assistant flags,
+even flags for other languages. The collector skips screenshot extraction, so
+the export is complete after this step. During the scan it reports the current
+site, candidates checked after each page, and the number of description updates
+prepared per site.
+
+Language names are case-insensitive. Quote names containing spaces, such as
+`--ua="english (gb)"`. Names that share a flag URL match the same descriptions.
+Add `--uploader` to restrict the language search to one uploader.
 
 ## 2. Match the results to torrents in qui
 

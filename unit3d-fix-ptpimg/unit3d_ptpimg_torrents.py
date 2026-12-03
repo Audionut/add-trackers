@@ -31,8 +31,11 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
+from time import monotonic, sleep
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -40,6 +43,7 @@ import requests
 
 
 DEFAULT_API_PATH = "/api/torrents/filter"
+REQUEST_INTERVAL_SECONDS = 2.0
 PTPIMG_URL = r"https?://(?:www\.)?ptpimg\.me/[^\s<>\"'\[\]]+"
 IMAGE_TAG_START = r"\[img(?:[=\s][^\]]*)?\]\s*"
 PTPIMG_BBCODE = re.compile(
@@ -53,81 +57,115 @@ PTPIMG_BBCODE_URLS = re.compile(
     re.IGNORECASE,
 )
 # Upload Assistant LANGUAGE_CODE_MAP (c3ec850) to UNIT3D public/img/flags (0bd49f7).
-UNIT3D_FLAGS = {
-    "/02e17w.png": "my",
-    "/082090.png": "se",
-    "/0p1tli.png": "kh",
-    "/11350x.png": "mx",  # UNIT3D's Latin American Spanish flag.
-    "/19t9rv.png": "ba",
-    "/1t11u4.png": "no",
-    "/2139p2.png": "rs",
-    "/2fw03g.png": "nz",
-    "/2g5lva.png": "mk",
-    "/2tvwgn.png": "kr",
-    "/320pa6.png": "so",
-    "/336unh.png": "kg",
-    "/38ru43.png": "th",
-    "/3x2y1b.png": "lv",
-    "/40o553.png": "is",
-    "/52x189.png": "lu",
-    "/56e7y5.png": "bt",
-    "/5g8i9u.png": "ae",
-    "/5j1a7q.png": "pt",
-    "/5jw1jp.png": "il",
-    "/5m75n3.png": "cz",
-    "/5yd3sp.png": "np",
-    "/61yp81.png": "si",
-    "/6nmwpx.png": "nl",
-    "/70994n.png": "sk",
-    "/71x9mk.png": "ie",
-    "/7teg09.png": "za",
-    "/89854s.png": "uz",
-    "/8nt3zq.png": "ws",
-    "/9d3z9w.png": "ph",
-    "/9l34il.png": "ng",
-    "/a9w539.png": "gb",  # Shared by English (GB) and Welsh.
-    "/ao762a.png": "it",
-    "/b444z8.png": "lt",
-    "/d0l479.png": "in",  # Shared Indian flag.
-    "/d8fp6k.png": "ua",
-    "/dw8d04.png": "de",
-    "/ea3yv3.png": "cn",
-    "/ei4s6u.png": "can-qc",
-    "/f00c8u.png": "id",
-    "/f64wlp.png": "ht",
-    "/fr4aj7.png": "hu",
-    "/g290wo.png": "iq",  # Regional approximation for Kurdish.
-    "/g4jg39.png": "tr",
-    "/h3rbe0.png": "az",
-    "/i0y103.png": "ir",
-    "/i9pt6k.png": "af",  # Pashto choice for the shared Afrikaans/Pashto URL.
-    "/ine2fd.png": "us",
-    "/iushg1.png": "by",
-    "/jq996n.png": "bd",
-    "/m35c41.png": "dk",
-    "/m73uwa.png": "pl",
-    "/m7mfoi.png": "fr",
-    "/n3nan1.png": "la",
-    "/n5120r.png": "mg",
-    "/o1amm3.png": "jp",
-    "/p4354c.png": "fi",
-    "/p8sgla.png": "br",
-    "/pp412q.png": "ge",
-    "/px1u3e.png": "gr",
-    "/qnuya2.png": "vn",
-    "/rxi533.png": "hr",
-    "/sfhik8.png": "al",
-    "/tq1h8b.png": "kz",
-    "/ua46c2.png": "mt",
-    "/un9dc6.png": "bg",
-    "/ux94x0.png": "ro",
-    "/v33j64.png": "ru",
-    "/v4h5bf.png": "es-ct",
-    "/xj51b9.png": "es",  # The original Spanish flag, also used for Basque and Galician.
-    "/z23gg5.png": "pk",
-    "/z25pmk.png": "ee",
-    "/z2h682.png": "mn",
-    "/zm816y.png": "am",  # Armenian choice for the shared Amharic/Armenian URL.
+# Each PTPImg path maps to a UNIT3D flag code and its Upload Assistant names.
+UPLOAD_ASSISTANT_FLAGS = {
+    "/02e17w.png": ("my", "malay"),
+    "/082090.png": ("se", "swedish"),
+    "/0p1tli.png": ("kh", "khmer"),
+    "/11350x.png": (
+        "mx",
+        "latin american",
+        "spanish (latin america)",
+    ),  # UNIT3D's Latin American Spanish flag.
+    "/19t9rv.png": ("ba", "bosnian"),
+    "/1t11u4.png": ("no", "norwegian"),
+    "/2139p2.png": ("rs", "serbian"),
+    "/2fw03g.png": ("nz", "maori"),
+    "/2g5lva.png": ("mk", "macedonian"),
+    "/2tvwgn.png": ("kr", "korean"),
+    "/320pa6.png": ("so", "somali"),
+    "/336unh.png": ("kg", "kyrgyz"),
+    "/38ru43.png": ("th", "thai"),
+    "/3x2y1b.png": ("lv", "latvian"),
+    "/40o553.png": ("is", "icelandic"),
+    "/52x189.png": ("lu", "luxembourgish"),
+    "/56e7y5.png": ("bt", "dzongkha"),
+    "/5g8i9u.png": ("ae", "arabic"),
+    "/5j1a7q.png": ("pt", "portuguese"),
+    "/5jw1jp.png": ("il", "hebrew", "yiddish"),
+    "/5m75n3.png": ("cz", "czech"),
+    "/5yd3sp.png": ("np", "nepali"),
+    "/61yp81.png": ("si", "slovenian"),
+    "/6nmwpx.png": ("nl", "dutch"),
+    "/70994n.png": ("sk", "slovak"),
+    "/71x9mk.png": ("ie", "irish"),
+    "/7teg09.png": ("za", "xhosa", "zulu"),
+    "/89854s.png": ("uz", "uzbek"),
+    "/8nt3zq.png": ("ws", "samoan"),
+    "/9d3z9w.png": ("ph", "filipino"),
+    "/9l34il.png": ("ng", "yoruba"),
+    "/a9w539.png": ("gb", "english (gb)", "welsh"),  # Shared by English (GB) and Welsh.
+    "/ao762a.png": ("it", "italian"),
+    "/b444z8.png": ("lt", "lithuanian"),
+    "/d0l479.png": (
+        "in",
+        "gujarati",
+        "hindi",
+        "kannada",
+        "malayalam",
+        "marathi",
+        "punjabi",
+        "swahili",
+        "tamil",
+        "telugu",
+    ),  # Shared Indian flag.
+    "/d8fp6k.png": ("ua", "ukrainian"),
+    "/dw8d04.png": ("de", "german"),
+    "/ea3yv3.png": ("cn", "chinese"),
+    "/ei4s6u.png": ("can-qc", "french (canada)", "french canadian"),
+    "/f00c8u.png": ("id", "indonesian"),
+    "/f64wlp.png": ("ht", "haitian creole"),
+    "/fr4aj7.png": ("hu", "hungarian"),
+    "/g290wo.png": ("iq", "kurdish"),  # Regional approximation for Kurdish.
+    "/g4jg39.png": ("tr", "turkish"),
+    "/h3rbe0.png": ("az", "azerbaijani"),
+    "/i0y103.png": ("ir", "persian"),
+    "/i9pt6k.png": (
+        "af",
+        "afrikaans",
+        "pashto",
+    ),  # Pashto choice for the shared Afrikaans/Pashto URL.
+    "/ine2fd.png": ("us", "english"),
+    "/iushg1.png": ("by", "belarusian"),
+    "/jq996n.png": ("bd", "bengali"),
+    "/m35c41.png": ("dk", "danish"),
+    "/m73uwa.png": ("pl", "polish"),
+    "/m7mfoi.png": ("fr", "french"),
+    "/n3nan1.png": ("la", "lao"),
+    "/n5120r.png": ("mg", "malagasy"),
+    "/o1amm3.png": ("jp", "japanese"),
+    "/p4354c.png": ("fi", "finnish"),
+    "/p8sgla.png": ("br", "brazilian", "portuguese (brazil)"),
+    "/pp412q.png": ("ge", "georgian"),
+    "/px1u3e.png": ("gr", "greek"),
+    "/qnuya2.png": ("vn", "vietnamese"),
+    "/rxi533.png": ("hr", "croatian"),
+    "/sfhik8.png": ("al", "albanian"),
+    "/tq1h8b.png": ("kz", "kazakh"),
+    "/ua46c2.png": ("mt", "maltese"),
+    "/un9dc6.png": ("bg", "bulgarian"),
+    "/ux94x0.png": ("ro", "romanian"),
+    "/v33j64.png": ("ru", "russian"),
+    "/v4h5bf.png": ("es-ct", "catalan"),
+    "/xj51b9.png": (
+        "es",
+        "basque",
+        "galician",
+        "spanish",
+    ),  # The original Spanish flag, also used for Basque and Galician.
+    "/z23gg5.png": ("pk", "urdu"),
+    "/z25pmk.png": ("ee", "estonian"),
+    "/z2h682.png": ("mn", "mongolian"),
+    "/zm816y.png": (
+        "am",
+        "amharic",
+        "armenian",
+    ),  # Armenian choice for the shared Amharic/Armenian URL.
+}
+UA_FLAG_FILENAMES = {
+    language: path.removeprefix("/")
+    for path, (_, *languages) in UPLOAD_ASSISTANT_FLAGS.items()
+    for language in languages
 }
 
 
@@ -303,20 +341,29 @@ def next_page_params(payload: dict[str, Any]) -> dict[str, str] | None:
 def iter_api_records(
     session: requests.Session,
     site: Site,
-    uploader: str,
+    uploader: str | None,
     timeout: float,
+    *,
+    description_filter: str = "ptpimg",
+    report_progress: bool = False,
+    page_limit: int | None = None,
+    wait_for_request: Callable[[], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Yield torrent records from every API page for one uploader.
+    """Yield torrent records from every API page matching the filters.
 
-    The uploader and ptpimg description filters are reapplied to each page.
+    The description filter and any uploader filter are reapplied to each page.
 
     Raises:
         Unit3dError: If pagination repeats or a response has an invalid shape.
     """
 
-    base_params = {"description": "ptpimg", "uploader": uploader, "perPage": "100"}
+    base_params = {"description": description_filter, "perPage": "100"}
+    if uploader is not None:
+        base_params["uploader"] = uploader
     params = dict(base_params)
     seen_pages: set[tuple[tuple[str, str], ...]] = set()
+    page_number = 0
+    checked = 0
 
     while True:
         marker = tuple(sorted(params.items()))
@@ -324,6 +371,8 @@ def iter_api_records(
             raise Unit3dError(f"{site.name}: API repeated a pagination link")
         seen_pages.add(marker)
 
+        if wait_for_request is not None:
+            wait_for_request()
         payload = request_page(session, site, params, timeout)
         records = payload.get("data")
         if not isinstance(records, list):
@@ -334,34 +383,60 @@ def iter_api_records(
                 raise Unit3dError(f"{site.name}: API returned a non-object torrent record")
             yield record
 
+        page_number += 1
+        if report_progress:
+            checked += len(records)
+            print(
+                f"{site.name}: page {page_number} complete, "
+                f"checked {len(records)} candidates ({checked} total)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        if page_limit is not None and page_number >= page_limit:
+            return
         paging = next_page_params(payload)
         if paging is None:
             return
         params = base_params | paging
 
 
-def replace_language_flags(description: str) -> str | None:
-    """Return the description with UNIT3D flag URLs if any were replaced."""
+def replace_language_flags(
+    description: str, *, required_flag_path: str | None = None
+) -> str | None:
+    """Rewrite flag URLs, requiring the selected flag when given."""
+    matched_required_flag = required_flag_path is None
 
     def replace_url(match: re.Match[str]) -> str:
+        nonlocal matched_required_flag
         url = match["link"] or match["image"]
-        flag = UNIT3D_FLAGS.get(urlparse(url).path)
+        path = urlparse(url).path
+        flag = UPLOAD_ASSISTANT_FLAGS.get(path)
         if flag is None:
             return match[0]
-        return f"{match['opening'] or ''}/img/flags/{flag}.png"
+        if path == required_flag_path:
+            matched_required_flag = True
+        flag_code, *_ = flag
+        return f"{match['opening'] or ''}/img/flags/{flag_code}.png"
 
     updated = PTPIMG_BBCODE_URLS.sub(replace_url, description)
-    return updated if updated != description else None
+    return updated if matched_required_flag and updated != description else None
 
 
 def iter_matches(
     session: requests.Session,
     site: Site,
-    uploader: str,
+    uploader: str | None,
     timeout: float = 30,
+    *,
+    flag_filename: str | None = None,
+    page_limit: int | None = None,
+    wait_for_request: Callable[[], None] | None = None,
 ) -> Iterator[Match]:
     """Yield unique torrents containing linked PTPImg screenshots or flags.
 
+    A flag filename limits results to descriptions containing that flag and
+    disables screenshot extraction.
     Duplicate records are suppressed by torrent ID within the site scan.
 
     Raises:
@@ -369,8 +444,18 @@ def iter_matches(
     """
 
     seen_ids: set[str] = set()
+    required_flag_path = f"/{flag_filename}" if flag_filename is not None else None
 
-    for record in iter_api_records(session, site, uploader, timeout):
+    for record in iter_api_records(
+        session,
+        site,
+        uploader,
+        timeout,
+        description_filter=flag_filename or "ptpimg",
+        report_progress=flag_filename is not None,
+        page_limit=page_limit,
+        wait_for_request=wait_for_request,
+    ):
         attributes = record.get("attributes")
         if not isinstance(attributes, dict):
             raise Unit3dError(f"{site.name}: torrent record is missing attributes")
@@ -378,13 +463,17 @@ def iter_matches(
         description = attributes.get("description")
         if not isinstance(description, str):
             continue
-        description_bbcode = "".join(
-            block.group(0)
-            for block in PTPIMG_BBCODE.finditer(description)
-            if urlparse(block["image"]).path not in UNIT3D_FLAGS
-            if urlparse(block["link"]).path not in UNIT3D_FLAGS
+        description_bbcode = ""
+        if flag_filename is None:
+            description_bbcode = "".join(
+                block.group(0)
+                for block in PTPIMG_BBCODE.finditer(description)
+                if urlparse(block["image"]).path not in UPLOAD_ASSISTANT_FLAGS
+                if urlparse(block["link"]).path not in UPLOAD_ASSISTANT_FLAGS
+            )
+        description_with_unit3d_flags = replace_language_flags(
+            description, required_flag_path=required_flag_path
         )
-        description_with_unit3d_flags = replace_language_flags(description)
         if not description_bbcode and description_with_unit3d_flags is None:
             continue
 
@@ -431,35 +520,59 @@ def site_details_url(site: Site, torrent_id: str, api_url: Any) -> str:
     return fallback
 
 
-def save_matches(path: Path, matches: list[Match]) -> None:
-    """Write matches as indented UTF-8 JSON.
+def save_matches(path: Path, matches: list[Match]) -> Path | None:
+    """Write the results JSON and return the directory of revised BBCode files.
 
     Raises:
-        Unit3dError: If the output file cannot be written.
+        Unit3dError: If an output file cannot be written.
     """
 
     payload = []
-    for match in matches:
-        item = {
-            "site": match.site,
-            "torrent_id": match.torrent_id,
-            "name": match.name,
-            "folder": match.folder,
-            "file_names": list(match.file_names),
-            "details_url": match.details_url,
-            "description_bbcode": match.description_bbcode,
-        }
-        if match.description_with_unit3d_flags is not None:
-            item["description_with_unit3d_flags"] = match.description_with_unit3d_flags
-        payload.append(item)
+    bbcode_dir = None
     try:
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        for match in matches:
+            item = {
+                "site": match.site,
+                "torrent_id": match.torrent_id,
+                "name": match.name,
+                "folder": match.folder,
+                "file_names": list(match.file_names),
+                "details_url": match.details_url,
+                "description_bbcode": match.description_bbcode,
+            }
+            if match.description_with_unit3d_flags is not None:
+                if not (match.torrent_id.isascii() and match.torrent_id.isdecimal()):
+                    raise Unit3dError(
+                        f"{match.site}: invalid torrent ID for BBCode export {match.torrent_id!r}"
+                    )
+                if bbcode_dir is None:
+                    bbcode_dir = Path(
+                        mkdtemp(prefix=f"unit3d_bbcode_{path.stem}_", dir=path.parent)
+                    )
+                description = re.sub(
+                    r"\r\n|\n\r|\r", "\n", match.description_with_unit3d_flags
+                )
+                site_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", match.site)
+                site_dir = bbcode_dir / (site_name.rstrip(" .") or "site")
+                site_dir.mkdir(exist_ok=True)
+                bbcode_path = site_dir / f"{match.torrent_id}.bbcode"
+                with bbcode_path.open("x", encoding="utf-8", newline="\n") as stream:
+                    stream.write(description)
+                item["description_with_unit3d_flags"] = description
+                item["updated_description_file"] = bbcode_path.relative_to(
+                    bbcode_dir.parent
+                ).as_posix()
+            payload.append(item)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
     except OSError as error:
         raise Unit3dError(f"Cannot write results to {path}: {error}") from error
+    return bbcode_dir
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse the site config, uploader, and JSON output arguments."""
+    """Parse the site config, search filters, and JSON output arguments."""
 
     parser = argparse.ArgumentParser(
         description="Save UNIT3D torrents with ptpimg.me image BBCode to JSON."
@@ -467,14 +580,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "config", type=Path, help="Shared JSON config containing the sites array"
     )
-    parser.add_argument("--uploader", required=True, help="Only search torrents uploaded by this username")
+    parser.add_argument(
+        "--uploader", help="Only search torrents uploaded by this username"
+    )
+    parser.add_argument(
+        "--ua",
+        metavar="LANGUAGE",
+        help="Search for one Upload Assistant flag and export description fixes only",
+    )
+    parser.add_argument(
+        "--site",
+        metavar="NAME",
+        help="Scan one configured site by name",
+    )
+    parser.add_argument(
+        "-pages",
+        dest="page_limit",
+        metavar="COUNT",
+        type=int,
+        help="Maximum number of API pages to scan per site",
+    )
     parser.add_argument(
         "--output",
         type=Path,
         default=Path("unit3d_ptpimg_results.json"),
         help="JSON output path (default: unit3d_ptpimg_results.json)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.page_limit is not None and args.page_limit < 1:
+        parser.error("-pages must be at least 1")
+    args.flag_filename = None
+    if args.ua is not None:
+        args.flag_filename = UA_FLAG_FILENAMES.get(args.ua.strip().casefold())
+        if args.flag_filename is None:
+            parser.error(f"--ua: unknown Upload Assistant language {args.ua!r}")
+    elif args.uploader is None:
+        parser.error("provide --uploader or --ua")
+    return args
 
 
 def main() -> int:
@@ -488,13 +630,37 @@ def main() -> int:
     args = parse_args()
     try:
         sites = load_sites(args.config)
+        if args.site is not None:
+            site_name = args.site.strip().casefold()
+            sites = [site for site in sites if site.name.casefold() == site_name]
+            if len(sites) != 1:
+                raise Unit3dError(
+                    f"--site {args.site!r} must match one configured site name (found {len(sites)})"
+                )
     except Unit3dError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2
 
     failed = False
     matches: list[Match] = []
-    for site in sites:
+    flag_filename = args.flag_filename
+    next_request_at = monotonic()
+
+    def wait_for_request() -> None:
+        nonlocal next_request_at
+        delay = next_request_at - monotonic()
+        if delay > 0:
+            sleep(delay)
+        next_request_at = monotonic() + REQUEST_INTERVAL_SECONDS
+
+    for index, site in enumerate(sites, start=1):
+        previous_matches = len(matches)
+        if flag_filename is not None:
+            print(
+                f"[{index}/{len(sites)}] {site.name}: searching descriptions for {flag_filename}",
+                file=sys.stderr,
+                flush=True,
+            )
         try:
             with requests.Session() as session:
                 session.headers.update(
@@ -504,18 +670,35 @@ def main() -> int:
                         "User-Agent": "unit3d-ptpimg-torrents/1.0",
                     }
                 )
-                matches.extend(iter_matches(session, site, args.uploader))
+                matches.extend(
+                    iter_matches(
+                        session,
+                        site,
+                        args.uploader,
+                        flag_filename=flag_filename,
+                        page_limit=args.page_limit,
+                        wait_for_request=wait_for_request,
+                    )
+                )
         except Unit3dError as error:
             failed = True
             print(f"Error: {error}", file=sys.stderr)
+        if flag_filename is not None:
+            print(
+                f"{site.name}: prepared {len(matches) - previous_matches} description updates",
+                file=sys.stderr,
+                flush=True,
+            )
 
     try:
-        save_matches(args.output, matches)
+        bbcode_dir = save_matches(args.output, matches)
     except Unit3dError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2
 
     print(f"Saved {len(matches)} matching torrents to {args.output}")
+    if bbcode_dir is not None:
+        print(f"Saved paste-ready descriptions to {bbcode_dir}")
 
     return 1 if failed else 0
 

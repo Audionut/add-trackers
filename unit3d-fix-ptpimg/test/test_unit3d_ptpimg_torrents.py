@@ -4,8 +4,11 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext, redirect_stderr
+from io import StringIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -16,6 +19,7 @@ from unit3d_ptpimg_torrents import (
     Unit3dError,
     iter_matches,
     load_sites,
+    main,
     next_page_params,
     save_matches,
     torrent_file_names,
@@ -37,6 +41,7 @@ class FakeSession:
     def __init__(self, payloads: list[dict[str, Any]]) -> None:
         self.payloads = iter(payloads)
         self.calls: list[tuple[str, dict[str, str], float]] = []
+        self.headers: dict[str, str] = {}
 
     def get(self, url: str, params: dict[str, str], timeout: float) -> FakeResponse:
         self.calls.append((url, dict(params), timeout))
@@ -254,6 +259,168 @@ class Unit3dPtpimgTorrentsTest(unittest.TestCase):
         [source] = group["source_torrents"]
         self.assertEqual(source["torrent_id"], "16")
         self.assertEqual(source["description_bbcode"], screenshot)
+
+    def test_ua_searches_one_flag_and_exports_all_replacements_only(self) -> None:
+        english = "[img=25x10]http://www.ptpimg.me/ine2fd.png?version=1[/img]"
+        bulgarian = "[img=20]https://ptpimg.me/un9dc6.png[/img]"
+        screenshot = (
+            "[url=https://ptpimg.me/shot.png]"
+            "[img=350]https://ptpimg.me/shot.png[/img][/url]"
+        )
+        session = FakeSession(
+            [
+                {
+                    "data": [
+                        {
+                            "id": "1",
+                            "attributes": {
+                                "name": "Mixed",
+                                "description": f"{english}\r\n{bulgarian}\n\r{screenshot}",
+                            },
+                        },
+                    ],
+                    "links": {
+                        "next": "https://aither.cc/api/torrents/filter?page=2&description=ptpimg"
+                    },
+                },
+                {
+                    "data": [
+                        {
+                            "id": "2",
+                            "attributes": {
+                                "name": "Other Flags",
+                                "description": (
+                                    f"[img]https://example.com/ine2fd.png[/img]\n{bulgarian}"
+                                ),
+                            },
+                        },
+                    ],
+                },
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            output = Path(directory) / "results.json"
+            config.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "Aither",
+                            "url": "https://aither.cc",
+                            "api_token": "test",
+                        },
+                        {
+                            "name": "Second",
+                            "url": "https://second.example",
+                            "api_token": "second-test",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            argv = [
+                "unit3d_ptpimg_torrents.py",
+                str(config),
+                "--ua=English",
+                "--site=aither",
+                "-pages",
+                "2",
+                "--output",
+                str(output),
+            ]
+            progress = StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch("unit3d_ptpimg_torrents.requests.Session") as session_factory,
+                patch("unit3d_ptpimg_torrents.sleep"),
+                redirect_stderr(progress),
+            ):
+                session_factory.return_value.__enter__.return_value = session
+                self.assertEqual(main(), 0)
+                session_factory.assert_called_once()
+
+            [result] = json.loads(output.read_text(encoding="utf-8"))
+            bbcode_path = output.parent / result["updated_description_file"]
+            self.assertEqual(bbcode_path.parent.name, "Aither")
+            self.assertEqual(bbcode_path.name, "1.bbcode")
+            bbcode_content = bbcode_path.read_bytes().decode("utf-8")
+            self.assertEqual(load_source_groups(output), [])
+
+        self.assertRegex(
+            progress.getvalue(),
+            r"(?s)\[1/1\] Aither.*ine2fd\.png.*page 1.*page 2.*2 total.*1 description",
+        )
+        self.assertEqual(
+            [params for _, params, _ in session.calls],
+            [
+                {"description": "ine2fd.png", "perPage": "100"},
+                {"description": "ine2fd.png", "perPage": "100", "page": "2"},
+            ],
+        )
+        self.assertEqual(result["torrent_id"], "1")
+        self.assertEqual(result["description_bbcode"], "")
+        expected_description = (
+            "[img=25x10]/img/flags/us.png[/img]\n"
+            f"[img=20]/img/flags/bg.png[/img]\n{screenshot}"
+        )
+        self.assertEqual(result["description_with_unit3d_flags"], expected_description)
+        self.assertEqual(bbcode_content, expected_description)
+
+    def test_caps_pages_per_site_and_paces_requests_across_sites(self) -> None:
+        now = 0.0
+        request_times: list[float] = []
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        class TimedSession(FakeSession):
+            def get(
+                self, url: str, params: dict[str, str], timeout: float
+            ) -> FakeResponse:
+                request_times.append(now)
+                response = super().get(url, params, timeout)
+                advance(3.0 if len(request_times) == 1 else 0.5)
+                return response
+
+        pages = [
+            {"data": [], "links": {"next": f"/api/torrents/filter?page={page}"}}
+            for page in (2, 3)
+        ]
+        sites = [
+            Site("First", "https://first.example", "test"),
+            Site("Second", "https://second.example", "test"),
+        ]
+        sessions = [TimedSession(pages) for _ in sites]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "results.json"
+            argv = [
+                "collector",
+                "config.json",
+                "--uploader=UploaderName",
+                "-pages",
+                "2",
+                "--output",
+                str(output),
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch("unit3d_ptpimg_torrents.load_sites", return_value=sites),
+                patch("unit3d_ptpimg_torrents.monotonic", side_effect=lambda: now),
+                patch("unit3d_ptpimg_torrents.sleep", side_effect=advance),
+                patch(
+                    "unit3d_ptpimg_torrents.requests.Session",
+                    side_effect=[nullcontext(session) for session in sessions],
+                ),
+            ):
+                self.assertEqual(main(), 0)
+
+        self.assertEqual(request_times, [0.0, 3.0, 5.0, 7.0])
+        for session in sessions:
+            self.assertEqual(
+                [params.get("page", "1") for _, params, _ in session.calls], ["1", "2"]
+            )
 
     def test_uses_last_page_metadata_when_next_link_is_absent(self) -> None:
         self.assertEqual(
