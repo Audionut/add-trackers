@@ -47,7 +47,8 @@
   const GENRE_STORAGE_PREFIX = 'unit3d_imdb_genres_';
   const GENRE_EXPORT_UPDATE_EVENT = 'unit3d:imdb-genres-ready';
   const SUPPLEMENTAL_CACHE_PREFIX = 'unit3d_imdb_supplemental_';
-  const ROTTEN_TOMATOES_CACHE_VERSION = 2;
+  const SUPPLEMENTAL_MISS_TTL_MS = 6 * 60 * 60 * 1000;
+  const ROTTEN_TOMATOES_CACHE_VERSION = 3;
   const METACRITIC_MUST_SEE_BADGE_URL =
     'https://www.metacritic.com/a/neutron/nodev4/images/logos/badge/must-see.svg';
   const UNIT3D_GENRE_IDS = {
@@ -443,10 +444,12 @@
 
   let currentImdbId = null;
   let currentTitleData = null;
+  let currentTitleDataUpdatedAt = null;
   let currentNamesData = [];
   let currentSoundtracks = [];
   let currentTrailerData = null;
   let currentSupplementalRatings = {};
+  const supplementalCacheWrites = new Map();
   let currentRenderToken = '';
   let renderTimer = null;
   let settings = { ...DEFAULT_SETTINGS };
@@ -1378,8 +1381,9 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
     currentImdbId = imdbId;
 
     try {
-      const result = await getTitleBundle(imdbId, (titleData, source) => {
+      const result = await getTitleBundle(imdbId, (titleData, source, updatedAt) => {
         currentTitleData = titleData;
+        currentTitleDataUpdatedAt = Number.isFinite(updatedAt) ? updatedAt : null;
         currentSupplementalRatings = createInitialSupplementalState();
         publishTagHiddenTitleData(imdbId, currentTitleData, source);
         publishGenreSnapshot(imdbId, currentTitleData);
@@ -1461,13 +1465,15 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
 
     document.addEventListener(RATINGS_EXPORT_REQUEST_EVENT, async (event) => {
       const { imdbId, requestId } = event.detail || {};
-      const titleData =
-        imdbId === currentImdbId && currentTitleData
-          ? currentTitleData
-          : (await getCachedTitleData(imdbId))?.data?.title;
+      const isCurrentTitle = imdbId === currentImdbId && currentTitleData;
+      const cachedRecord = isCurrentTitle ? null : await getCachedTitleRecord(imdbId);
+      const titleData = isCurrentTitle ? currentTitleData : cachedRecord?.data?.data?.title;
+      const titleUpdatedAt = isCurrentTitle
+        ? currentTitleDataUpdatedAt
+        : (cachedRecord?.timestamp ?? null);
       document.dispatchEvent(
         new CustomEvent(RATINGS_EXPORT_RESPONSE_EVENT, {
-          detail: buildRatingsSnapshot(imdbId, titleData, requestId)
+          detail: buildRatingsSnapshot(imdbId, titleData, requestId, true, titleUpdatedAt)
         })
       );
     });
@@ -2212,6 +2218,7 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
       if (part.iconUrl) {
         const icon = document.createElement('img');
         icon.alt = part.iconAlt || '';
+        if (part.iconAlt) icon.title = part.iconAlt;
         icon.src = part.iconUrl;
         value.appendChild(icon);
       }
@@ -2234,6 +2241,12 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
         meta.textContent = part.meta || '';
       }
       item.append(value, itemLabel, meta);
+      if (part.metaDetail) {
+        const detail = document.createElement('div');
+        detail.className = 'unit3d-imdb-rating-meta';
+        detail.textContent = part.metaDetail;
+        item.appendChild(detail);
+      }
       split.appendChild(item);
     });
     card.appendChild(split);
@@ -2245,6 +2258,8 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
       const rt = currentSupplementalRatings.rottenTomatoes;
       const data = rt?.data;
       if (rt?.status === 'pending' || rt?.status === 'error' || data) {
+        const criticFreshness = formatRtFreshnessDetail(data?.critic, rt);
+        const userFreshness = formatRtFreshnessDetail(data?.user, rt);
         cards.push(
           buildSplitRatingCard('Rotten Tomatoes', data?.url || imdbTitleUrl(currentImdbId), [
             {
@@ -2252,8 +2267,11 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
               iconUrl: data?.critic?.icon || '',
               label: 'Critics',
               meta: formatRtCount(data?.critic, rt),
+              metaDetail: criticFreshness,
               metaTitle: Number.isFinite(data?.critic?.percent)
-                ? `${data.critic.percent}% of critics have given this movie a positive review.`
+                ? `${data.critic.percent}% of critics have given this movie a positive review.${
+                    criticFreshness ? ` (${criticFreshness})` : ''
+                  }`
                 : '',
               metaUrl: data?.critic?.url || '',
               value: formatRtPercent(data?.critic, rt)
@@ -2263,8 +2281,11 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
               iconUrl: data?.user?.icon || '',
               label: 'Users',
               meta: formatRtCount(data?.user, rt),
+              metaDetail: userFreshness,
               metaTitle: Number.isFinite(data?.user?.percent)
-                ? `${data.user.percent}% of users have rated this movie 3.5 stars or higher.`
+                ? `${data.user.percent}% of users have rated this movie 3.5 stars or higher.${
+                    userFreshness ? ` (${userFreshness})` : ''
+                  }`
                 : '',
               metaUrl: data?.user?.url || '',
               value: formatRtPercent(data?.user, rt)
@@ -2328,6 +2349,19 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
         .trim();
     }
     return Number.isFinite(part?.count) ? `${formatCount(part.count)} votes` : 'Unknown';
+  }
+
+  function formatRtFreshnessBreakdown(part) {
+    if (!Number.isFinite(part?.freshCount) || !Number.isFinite(part?.rottenCount)) return '';
+    if (part.freshCount + part.rottenCount <= 0) return '';
+    return `${formatCount(part.freshCount)} Fresh / ${formatCount(part.rottenCount)} Rotten`;
+  }
+
+  function formatRtFreshnessDetail(part, provider) {
+    if (!provider || provider.status === 'pending' || provider.status === 'error') return '';
+    const statusLabel = part?.iconLabel && part.iconLabel !== 'Unknown' ? part.iconLabel : '';
+    const breakdown = formatRtFreshnessBreakdown(part);
+    return [statusLabel, breakdown].filter(Boolean).join(' · ');
   }
 
   function formatProviderScore(provider, key) {
@@ -4678,14 +4712,15 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
   }
 
   async function getTitleBundle(imdbId, onTitleData) {
-    const cached = await getCachedTitleData(imdbId);
+    const cachedRecord = await getCachedTitleRecord(imdbId);
+    const cached = cachedRecord?.data;
     if (
       cached?.version === TITLE_CACHE_VERSION &&
       cached?.data?.title &&
       hasRequiredTitleData(cached.data.title)
     ) {
       const titleData = prepareTitleCredits(cached.data.title);
-      onTitleData?.(titleData, 'cache-hit');
+      onTitleData?.(titleData, 'cache-hit', cachedRecord.timestamp);
       const [namesData, trailerData] = await Promise.all([
         fetchNames(getNameIds(titleData)),
         settings.showTrailerPanel ? fetchIMDbTrailerData(imdbId, titleData) : Promise.resolve(null)
@@ -4695,26 +4730,33 @@ html.unit3d-ptp-adapter-enabled .unit3d-imdb-trailer-video-loading::after {
         soundtracks: processSoundtracks(titleData, namesData),
         source: 'cache-hit',
         trailerData,
-        titleData
+        titleData,
+        updatedAt: cachedRecord.timestamp
       };
     }
 
     const titleData = prepareTitleCredits(await fetchTitleData(imdbId));
-    onTitleData?.(titleData, 'api-fetch');
+    const fetchedAt = Date.now();
+    onTitleData?.(titleData, 'api-fetch', fetchedAt);
     const [namesData, trailerData] = await Promise.all([
       fetchNames(getNameIds(titleData)),
       settings.showTrailerPanel ? fetchIMDbTrailerData(imdbId, titleData) : Promise.resolve(null),
-      setCache(`${CACHE_PREFIX}${imdbId}`, {
-        data: { title: titleData },
-        version: TITLE_CACHE_VERSION
-      })
+      setCache(
+        `${CACHE_PREFIX}${imdbId}`,
+        {
+          data: { title: titleData },
+          version: TITLE_CACHE_VERSION
+        },
+        fetchedAt
+      )
     ]);
     return {
       namesData,
       soundtracks: processSoundtracks(titleData, namesData),
       source: 'api-fetch',
       trailerData,
-      titleData
+      titleData,
+      updatedAt: fetchedAt
     };
   }
 
@@ -5707,20 +5749,26 @@ fragment ImdbReviewPick on ReviewsConnection {
     if (shouldFetchMetacriticData()) {
       tasks.push(
         updateSupplementalProvider('metacritic', () =>
-          fetchMetacriticWithCache(imdbId, titleData.metacritic?.url || '')
+          fetchMetacriticEntryWithCache(imdbId, titleData.metacritic?.url || '')
         )
       );
     }
     if (shouldFetchRottenTomatoesData()) {
       tasks.push(
-        updateSupplementalProvider('rottenTomatoes', () => fetchRottenTomatoesWithCache(imdbId))
+        updateSupplementalProvider('rottenTomatoes', () =>
+          fetchRottenTomatoesEntryWithCache(imdbId)
+        )
       );
     }
     if (shouldFetchTmdbData()) {
-      tasks.push(updateSupplementalProvider('tmdb', () => fetchTmdbWithCache(imdbId, titleData)));
+      tasks.push(
+        updateSupplementalProvider('tmdb', () => fetchTmdbEntryWithCache(imdbId, titleData))
+      );
     }
     if (shouldFetchLetterboxdData()) {
-      tasks.push(updateSupplementalProvider('letterboxd', () => fetchLetterboxdWithCache(imdbId)));
+      tasks.push(
+        updateSupplementalProvider('letterboxd', () => fetchLetterboxdEntryWithCache(imdbId))
+      );
     }
     await Promise.allSettled(tasks);
     publishRatingsSnapshot(imdbId, currentTitleData, true);
@@ -5767,11 +5815,11 @@ fragment ImdbReviewPick on ReviewsConnection {
 
   async function updateSupplementalProvider(key, loader) {
     try {
-      const data = await loader();
+      const { data, updatedAt } = await loader();
       currentSupplementalRatings[key] = {
         data,
         status: data ? 'ready' : 'unavailable',
-        updatedAt: Date.now()
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : null
       };
     } catch (error) {
       currentSupplementalRatings[key] = {
@@ -5786,23 +5834,80 @@ fragment ImdbReviewPick on ReviewsConnection {
     refreshRatingsPanel();
   }
 
-  async function getSupplementalRatingsCache(imdbId) {
-    return (await getCache(`${SUPPLEMENTAL_CACHE_PREFIX}${imdbId}`)) || {};
+  function getSupplementalProviderTtl(data) {
+    const baseTtl = settings.cacheExpiryDays * 24 * 60 * 60 * 1000;
+    return data === null ? Math.min(baseTtl, SUPPLEMENTAL_MISS_TTL_MS) : baseTtl;
   }
 
-  async function mergeSupplementalRatingsCache(imdbId, partial) {
-    const cached = await getSupplementalRatingsCache(imdbId);
-    const next = { ...(cached || {}), ...partial };
-    await setCache(`${SUPPLEMENTAL_CACHE_PREFIX}${imdbId}`, next);
-    return next;
+  async function readSupplementalProvidersCache(imdbId) {
+    const record = await readCacheRecord(`${SUPPLEMENTAL_CACHE_PREFIX}${imdbId}`);
+    if (!record || !record.data || typeof record.data !== 'object') return {};
+
+    if (record.data.providers && typeof record.data.providers === 'object') {
+      return { ...record.data.providers };
+    }
+
+    const providers = {};
+    ['metacritic', 'rottenTomatoes', 'tmdb', 'letterboxd'].forEach((key) => {
+      if (Object.prototype.hasOwnProperty.call(record.data, key)) {
+        providers[key] = {
+          data: record.data[key],
+          fetchedAt: record.timestamp,
+          legacy: true
+        };
+      }
+    });
+    return providers;
   }
 
-  async function fetchMetacriticWithCache(imdbId, url) {
-    const cached = await getSupplementalRatingsCache(imdbId);
-    if (cached && Object.prototype.hasOwnProperty.call(cached, 'metacritic')) {
-      const metacritic = normalizeMetacriticPayload(cached.metacritic);
+  async function getSupplementalProviderCacheEntry(imdbId, key) {
+    const providers = await readSupplementalProvidersCache(imdbId);
+    const entry = providers[key];
+    if (!entry || !Number.isFinite(entry.fetchedAt)) return null;
+    if (Date.now() - entry.fetchedAt >= getSupplementalProviderTtl(entry.data)) return null;
+    return entry;
+  }
+
+  function runSupplementalCacheWrite(imdbId, task) {
+    const previous = supplementalCacheWrites.get(imdbId) || Promise.resolve();
+    const current = previous.catch(() => {}).then(task);
+    supplementalCacheWrites.set(imdbId, current);
+    current.finally(() => {
+      if (supplementalCacheWrites.get(imdbId) === current) {
+        supplementalCacheWrites.delete(imdbId);
+      }
+    });
+    return current;
+  }
+
+  async function setSupplementalProviderCacheEntry(imdbId, key, data, extra = {}) {
+    return runSupplementalCacheWrite(imdbId, async () => {
+      const existing = await readSupplementalProvidersCache(imdbId);
+      const now = Date.now();
+      const providers = {};
+      Object.entries(existing).forEach(([providerKey, entry]) => {
+        if (
+          providerKey === key ||
+          !entry ||
+          !Number.isFinite(entry.fetchedAt) ||
+          now - entry.fetchedAt >= getSupplementalProviderTtl(entry.data)
+        ) {
+          return;
+        }
+        providers[providerKey] = entry;
+      });
+      providers[key] = { ...extra, data, fetchedAt: now };
+      await setCache(`${SUPPLEMENTAL_CACHE_PREFIX}${imdbId}`, { providers }, now);
+      return providers[key];
+    });
+  }
+
+  async function fetchMetacriticEntryWithCache(imdbId, url) {
+    const cached = await getSupplementalProviderCacheEntry(imdbId, 'metacritic');
+    if (cached) {
+      const metacritic = normalizeMetacriticPayload(cached.data);
       if (hasMetacriticUserData(metacritic) && hasRequiredMetacriticDetails(metacritic)) {
-        return metacritic;
+        return { data: metacritic, updatedAt: cached.fetchedAt };
       }
     }
 
@@ -5813,8 +5918,8 @@ fragment ImdbReviewPick on ReviewsConnection {
         requireUserBreakdown: settings.showMetacriticBreakdown
       })
     );
-    await mergeSupplementalRatingsCache(imdbId, { metacritic });
-    return metacritic;
+    const saved = await setSupplementalProviderCacheEntry(imdbId, 'metacritic', metacritic);
+    return { data: metacritic, updatedAt: saved.fetchedAt };
   }
 
   async function fetchMetacriticData(url, options = {}) {
@@ -6065,113 +6170,203 @@ fragment ImdbReviewPick on ReviewsConnection {
       .join(' / ');
   }
 
-  async function fetchRottenTomatoesWithCache(imdbId) {
-    const cached = await getSupplementalRatingsCache(imdbId);
-    if (cached && Object.prototype.hasOwnProperty.call(cached, 'rottenTomatoes')) {
-      if (isValidCachedRottenTomatoes(cached.rottenTomatoes)) return cached.rottenTomatoes;
+  async function fetchRottenTomatoesEntryWithCache(imdbId) {
+    const cached = await getSupplementalProviderCacheEntry(imdbId, 'rottenTomatoes');
+    if (cached && isValidCachedRottenTomatoes(cached.data, cached)) {
+      return { data: cached.data, updatedAt: cached.fetchedAt };
     }
 
     const rottenTomatoes = await fetchRottenTomatoesData(imdbId);
-    await mergeSupplementalRatingsCache(imdbId, { rottenTomatoes });
-    return rottenTomatoes;
+    const saved = await setSupplementalProviderCacheEntry(
+      imdbId,
+      'rottenTomatoes',
+      rottenTomatoes,
+      {
+        cacheVersion: ROTTEN_TOMATOES_CACHE_VERSION
+      }
+    );
+    return { data: rottenTomatoes, updatedAt: saved.fetchedAt };
+  }
+
+  async function fetchRottenTomatoesWithCache(imdbId) {
+    return (await fetchRottenTomatoesEntryWithCache(imdbId)).data;
   }
 
   async function fetchRottenTomatoesData(imdbId) {
-    const url = findRottenTomatoesUrl() || (await fetchRottenTomatoesUrlFromWikidata(imdbId));
-    if (!url) return null;
+    const tried = new Set();
+    let lastError = null;
 
-    const doc = parseHtmlDocument(await textRequest(url));
+    const tryCandidateUrls = async (urls) => {
+      for (const candidateUrl of urls) {
+        if (!candidateUrl || tried.has(candidateUrl)) continue;
+        tried.add(candidateUrl);
+        try {
+          const response = await textRequestDetailed(candidateUrl);
+          const canonicalUrl = normalizeRottenTomatoesTitleUrl(response.finalUrl || candidateUrl);
+          if (!canonicalUrl) continue;
+          const parsed = parseRottenTomatoesDocument(response.text, canonicalUrl);
+          if (parsed) return parsed;
+        } catch (error) {
+          if (!/^HTTP (?:404|410):/.test(error?.message || '')) {
+            lastError = error;
+          }
+        }
+      }
+      return null;
+    };
+
+    const pageResult = await tryCandidateUrls(findRottenTomatoesUrls());
+    if (pageResult) return pageResult;
+
+    let wikidataUrls = [];
+    try {
+      wikidataUrls = await fetchRottenTomatoesUrlsFromWikidata(imdbId);
+    } catch (error) {
+      if (!lastError) lastError = error;
+    }
+
+    const wikidataResult = await tryCandidateUrls(wikidataUrls);
+    if (wikidataResult) return wikidataResult;
+
+    if (lastError) throw lastError;
+    return null;
+  }
+
+  function parseRottenTomatoesDocument(html, url) {
+    const doc = parseHtmlDocument(html);
     const jsonText = doc.getElementById('media-scorecard-json')?.textContent || '';
     if (!jsonText) return null;
 
     const payload = JSON.parse(jsonText);
     const criticsScore = payload?.criticsScore || {};
     const audienceScore = payload?.audienceScore || {};
+    const overlayCritics = payload?.overlay?.criticsAll || {};
+    const overlayAudience = payload?.overlay?.audienceAll || {};
     const criticPercent = parsePercent(
       getFirstValue(
         criticsScore.scorePercent,
         criticsScore.score,
         criticsScore.tomatometer,
-        criticsScore.value
+        criticsScore.value,
+        overlayCritics.scorePercent
       )
     );
     const criticAverage = parsePercent(
       getFirstValue(criticsScore.averageRating, criticsScore.averageScore)
     );
+    const criticFreshCount = parseOptionalIntCount(
+      getFirstValue(
+        criticsScore.likedCount,
+        criticsScore.freshCount,
+        criticsScore.fresh,
+        overlayCritics.likedCount
+      )
+    );
+    const criticRottenCount = parseOptionalIntCount(
+      getFirstValue(
+        criticsScore.notLikedCount,
+        criticsScore.rottenCount,
+        criticsScore.rotten,
+        overlayCritics.notLikedCount
+      )
+    );
     const criticCountDisplay = getFirstValue(
       criticsScore.ratingCount,
       criticsScore.reviewCount,
-      criticsScore.count
+      criticsScore.count,
+      overlayCritics.ratingCount,
+      overlayCritics.reviewCount
     );
+    const criticCount =
+      criticCountDisplay !== undefined
+        ? parseCompactCount(criticCountDisplay)
+        : Number.isFinite(criticFreshCount) && Number.isFinite(criticRottenCount)
+          ? criticFreshCount + criticRottenCount
+          : null;
     const userPercent = parsePercent(
       getFirstValue(
         audienceScore.scorePercent,
         audienceScore.score,
         audienceScore.popcornScore,
-        audienceScore.value
+        audienceScore.value,
+        overlayAudience.scorePercent
       )
     );
     const userAverage = parsePercent(
-      getFirstValue(audienceScore.averageRating, audienceScore.averageScore)
+      getFirstValue(
+        audienceScore.averageRating,
+        audienceScore.averageScore,
+        overlayAudience.averageRating
+      )
     );
     const userCountDisplay = getFirstValue(
       audienceScore.bandedRatingCount,
       audienceScore.ratingCount,
-      audienceScore.count
+      audienceScore.count,
+      overlayAudience.bandedRatingCount
     );
+    const userCount = userCountDisplay !== undefined ? parseCompactCount(userCountDisplay) : null;
     const criticCertified = isRottenTomatoesCertified(criticsScore);
     const criticStatus = getRottenTomatoesCriticStatus(criticPercent, criticCertified);
-    const audienceStatus = getRottenTomatoesAudienceStatus(userPercent);
+    const userCertified = isRottenTomatoesCertified(audienceScore);
+    const audienceStatus = getRottenTomatoesAudienceStatus(userPercent, userCertified);
+    const baseUrl = url.replace(/\/+$/, '');
 
     return {
       cacheVersion: ROTTEN_TOMATOES_CACHE_VERSION,
       consensus: doc.querySelector('#critics-consensus p')?.textContent?.trim() || '',
       critic: {
         certified: criticCertified,
-        count: parseCompactCount(criticCountDisplay),
-        countDisplay: criticCountDisplay || '',
+        count: criticCount,
+        countDisplay: criticCountDisplay ?? '',
+        freshCount: criticFreshCount,
         icon: getRottenTomatoesCriticIcon(criticPercent, criticCertified),
         iconLabel: formatRottenTomatoesStatusLabel(criticStatus),
         percent: Number.isFinite(criticPercent) ? Math.trunc(criticPercent) : null,
+        rottenCount: criticRottenCount,
         score: Number.isFinite(criticAverage) ? Math.trunc(criticAverage * 10) : null,
+        status: criticStatus,
         type: getRottenTomatoesCriticType(criticsScore) || null,
-        url: `${url.replace(/\/+$/, '')}/reviews`
+        url: `${baseUrl}/reviews`
       },
-      url,
+      url: baseUrl,
       user: {
-        count: parseCompactCount(userCountDisplay),
-        countDisplay: userCountDisplay || '',
+        certified: userCertified,
+        count: userCount,
+        countDisplay: userCountDisplay ?? '',
         icon: getRottenTomatoesAudienceIcon(audienceStatus),
         iconLabel: formatRottenTomatoesStatusLabel(audienceStatus),
         percent: Number.isFinite(userPercent) ? Math.trunc(userPercent) : null,
         score: Number.isFinite(userAverage) ? Math.trunc(userAverage * 20) : null,
-        url: `${url.replace(/\/+$/, '')}/reviews?type=user`
+        status: audienceStatus,
+        type: getRottenTomatoesCriticType(audienceScore) || null,
+        url: `${baseUrl}/reviews?type=user`
       }
     };
   }
 
-  function getRottenTomatoesCriticType(criticsScore) {
+  function getRottenTomatoesCriticType(score) {
     const rawType = getFirstValue(
-      criticsScore?.scoreType,
-      criticsScore?.ratingState,
-      criticsScore?.tomatometerState,
-      criticsScore?.iconName,
-      criticsScore?.scoreIcon?.name,
-      criticsScore?.scoreIcon?.type,
-      criticsScore?.scoreIcon?.tomatometer,
-      criticsScore?.scoreSentiment,
-      criticsScore?.sentiment,
-      criticsScore?.classification?.type,
-      criticsScore?.classification
+      score?.scoreType,
+      score?.ratingState,
+      score?.tomatometerState,
+      score?.iconName,
+      score?.scoreIcon?.name,
+      score?.scoreIcon?.type,
+      score?.scoreIcon?.tomatometer,
+      score?.scoreSentiment,
+      score?.sentiment,
+      score?.classification?.type,
+      score?.classification
     );
     return rawType ? String(rawType).trim().toLowerCase() : '';
   }
 
-  function isRottenTomatoesCertified(criticsScore) {
+  function isRottenTomatoesCertified(score) {
     return (
-      criticsScore?.certified === true ||
-      criticsScore?.isCertified === true ||
-      getRottenTomatoesCriticType(criticsScore).includes('certified')
+      score?.certified === true ||
+      score?.isCertified === true ||
+      getRottenTomatoesCriticType(score).includes('certified')
     );
   }
 
@@ -6181,9 +6376,10 @@ fragment ImdbReviewPick on ReviewsConnection {
     return certified ? 'certified-fresh' : 'fresh';
   }
 
-  function getRottenTomatoesAudienceStatus(percent) {
+  function getRottenTomatoesAudienceStatus(percent, certified = false) {
     if (!Number.isFinite(percent)) return 'unknown';
-    return percent >= 60 ? 'upright-popcorn' : 'spilled-popcorn';
+    if (percent < 60) return 'spilled-popcorn';
+    return certified ? 'verified-hot' : 'upright-popcorn';
   }
 
   function formatRottenTomatoesStatusLabel(status) {
@@ -6193,16 +6389,17 @@ fragment ImdbReviewPick on ReviewsConnection {
       .join(' ');
   }
 
-  function isValidCachedRottenTomatoes(data) {
-    if (data === null) return true;
+  function isValidCachedRottenTomatoes(data, entry = null) {
+    if (data === null) {
+      return !entry?.legacy && entry?.cacheVersion === ROTTEN_TOMATOES_CACHE_VERSION;
+    }
     if (
       !/^data:image\/png;base64,/i.test(data?.critic?.icon || '') ||
       !/^data:image\/svg\+xml;base64,/i.test(data?.user?.icon || '')
     ) {
       return false;
     }
-    if (data.cacheVersion === ROTTEN_TOMATOES_CACHE_VERSION) return true;
-    return Number.isFinite(data.critic?.percent) && Number.isFinite(data.user?.percent);
+    return data.cacheVersion === ROTTEN_TOMATOES_CACHE_VERSION;
   }
 
   function getRottenTomatoesCriticIcon(percent, certified) {
@@ -6214,15 +6411,20 @@ fragment ImdbReviewPick on ReviewsConnection {
   }
 
   function getRottenTomatoesAudienceIcon(status) {
-    return status === 'spilled-popcorn'
-      ? rottenTomatoesAudienceSvgIcon(false)
-      : rottenTomatoesAudienceSvgIcon(true);
-  }
-
-  function rottenTomatoesAudienceSvgIcon(isUpright) {
-    const svg = isUpright
-      ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#d82027" d="M16 23h32l-4 34H20z"/><path fill="#fff" d="M23 26h5l1 28h-7zm13 0h5l-2 28h-7z"/><path fill="#f6d354" d="M16 23c0-5 4-9 9-9 2-5 12-5 14 0 5 0 9 4 9 9z"/><path fill="#d82027" d="M20 28h24v5H20z"/></svg>'
-      : '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><g transform="rotate(-18 32 32)"><path fill="#d82027" d="M14 28h32l-4 28H18z"/><path fill="#fff" d="M21 31h5l1 22h-7zm13 0h5l-2 22h-7z"/><path fill="#f6d354" d="M10 25c4-7 12-5 16-1 4-5 12-4 16 2-10 1-21 1-32-1z"/><circle cx="50" cy="45" r="4" fill="#f6d354"/><circle cx="44" cy="53" r="3" fill="#f6d354"/></g></svg>';
+    let svg;
+    if (status === 'spilled-popcorn') {
+      svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><g transform="rotate(-18 32 32)"><path fill="#d82027" d="M14 28h32l-4 28H18z"/><path fill="#fff" d="M21 31h5l1 22h-7zm13 0h5l-2 22h-7z"/><path fill="#f6d354" d="M10 25c4-7 12-5 16-1 4-5 12-4 16 2-10 1-21 1-32-1z"/><circle cx="50" cy="45" r="4" fill="#f6d354"/><circle cx="44" cy="53" r="3" fill="#f6d354"/></g></svg>';
+    } else if (status === 'verified-hot') {
+      svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#d82027" d="M14 24h32l-4 33H18z"/><path fill="#fff" d="M21 27h5l1 27h-7zm13 0h5l-2 27h-7z"/><path fill="#f6d354" d="M14 24c0-5 4-9 9-9 2-5 12-5 14 0 5 0 9 4 9 9z"/><path fill="#d82027" d="M18 29h24v5H18z"/><circle cx="48" cy="18" r="12" fill="#f59e0b" stroke="#fff" stroke-width="2"/><path fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M43 18l3 3 7-7"/></svg>';
+    } else if (status === 'upright-popcorn') {
+      svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#d82027" d="M16 23h32l-4 34H20z"/><path fill="#fff" d="M23 26h5l1 28h-7zm13 0h5l-2 28h-7z"/><path fill="#f6d354" d="M16 23c0-5 4-9 9-9 2-5 12-5 14 0 5 0 9 4 9 9z"/><path fill="#d82027" d="M20 28h24v5H20z"/></svg>';
+    } else {
+      svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#8b949e" d="M16 23h32l-4 34H20z"/><path fill="#d0d7de" d="M23 26h5l1 28h-7zm13 0h5l-2 28h-7z"/><path fill="#b1bac4" d="M16 23c0-5 4-9 9-9 2-5 12-5 14 0 5 0 9 4 9 9z"/><path fill="#6e7681" d="M20 28h24v5H20z"/></svg>';
+    }
     return `data:image/svg+xml;base64,${btoa(svg)}`;
   }
 
@@ -6237,30 +6439,88 @@ fragment ImdbReviewPick on ReviewsConnection {
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADIAAAAzBAMAAAAnTUYnAAAAMFBMVEX///8AAAD8/P/+/v/8/v/9/f/////9///8/P/////9/f/9/f/9///6///////7//9jXvJiAAAAEHRSTlPfAL/NsJUWol0ihXlpMk9AUJO7fgAAAZRJREFUOMt10j1Iw0AUwPGnEfxEfFVDq4j12S6CEDs4a7EUtxoo4ljQKohgq+jiUnFwcCmis3VwcHMRRBCKu1DQyUFEcBJpBxcnL9ckd6Z3f8iQ9yPkHQmg2zcG8uQlphObGhg5/lTIKhVMm2LvrTKWnH4moqugjJ08HcaTRIsYkDAbJolVDQh7gdsupR7KkqyTXLwhZOvt61KiKXmDXzGPXd9Xhfy4Q3Zl5wCMkidnxLKZpLI74NTjyqYDCwmiSfDaa8prkSgV7SDK+NLZlLCR3rcgQbEo+C1xqYOTTUUQ9TtiWsAy0suWJEaOyQjw+FxUYXIKqmaZXCilj4mllHaEcVCXg1GNlGBIIxUY1EgBBjQyoREL2rTPzDhiqIQ/o7QJ7W7zEIJghnueYWliSFaCcMu+zcpg8ruWHToQcFv7ferqgzIJyecxvJsqk3H1J2WCGX9nsUY3l5DinCUuEQuC9SIXxR9340okGoAudAXXAovVfMGPf3KLQsxHCVZQCOvI3/oOhfA2bD4/qKEQLzN/nkfRH1D6W+4DJAr9AAAAAElFTkSuQmCC'
   };
 
-  function findRottenTomatoesUrl() {
-    return (
-      document.querySelector(
-        '.meta__rotten a[href*="rottentomatoes.com/"], a.meta-id-tag[href*="rottentomatoes.com/"], a[href*="rottentomatoes.com/m/"], a[href*="rottentomatoes.com/tv/"]'
-      )?.href || ''
-    );
+  function normalizeRottenTomatoesTitleUrl(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+
+    let candidate = raw;
+    if (/^\/?(?:m|tv)\//i.test(candidate)) {
+      candidate = `https://www.rottentomatoes.com/${candidate.replace(/^\/+/, '')}`;
+    } else if (!/^https?:\/\/(?:[^/]+\.)?rottentomatoes\.com\//i.test(candidate)) {
+      const embeddedMatch = candidate.match(
+        /https?(?::\/\/|%3A%2F%2F)(?:[^/?#&]+\.)?rottentomatoes\.com(?:\/|%2F)[^\s"'&]*/i
+      );
+      if (!embeddedMatch) return '';
+      try {
+        candidate = decodeURIComponent(embeddedMatch[0]);
+      } catch {
+        candidate = embeddedMatch[0];
+      }
+    }
+
+    try {
+      const parsed = new URL(candidate);
+      if (!/(?:^|\.)rottentomatoes\.com$/i.test(parsed.hostname)) return '';
+      const match = parsed.pathname.match(/^\/(m|tv)\/([^/?#]+)(?:\/(s\d+))?(?:\/|$)/i);
+      if (!match) return '';
+      const mediaType = match[1].toLowerCase();
+      const slug = match[2];
+      const season = match[3] ? `/${match[3].toLowerCase()}` : '';
+      return `https://www.rottentomatoes.com/${mediaType}/${slug}${season}`;
+    } catch {
+      return '';
+    }
   }
 
-  async function fetchRottenTomatoesUrlFromWikidata(imdbId) {
+  function findRottenTomatoesUrls() {
+    const selectors = [
+      '.meta__rotten a[href*="rottentomatoes.com"]',
+      '.meta__ids a[href*="rottentomatoes.com"], .unit3d-ptp-ids-panel a[href*="rottentomatoes.com"], a.meta-id-tag[href*="rottentomatoes.com"]'
+    ];
+    const urls = [];
+    selectors.forEach((selector) => {
+      const links =
+        typeof document.querySelectorAll === 'function'
+          ? [...document.querySelectorAll(selector)]
+          : [document.querySelector(selector)].filter(Boolean);
+      links.forEach((link) => {
+        const normalized = normalizeRottenTomatoesTitleUrl(
+          link?.getAttribute?.('href') || link?.href || ''
+        );
+        if (normalized && !urls.includes(normalized)) urls.push(normalized);
+      });
+    });
+    return urls;
+  }
+
+  function findRottenTomatoesUrl() {
+    return findRottenTomatoesUrls()[0] || '';
+  }
+
+  async function fetchRottenTomatoesUrlsFromWikidata(imdbId) {
+    if (!imdbId) return [];
     const query = `SELECT * WHERE {?s wdt:P345 "${imdbId}". OPTIONAL { ?s wdt:P1258 ?Rotten_Tomatoes_ID. }}`;
     const payload = await jsonRequest(
-      `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(query)}`
+      `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(query)}`,
+      { Accept: 'application/sparql-results+json' }
     );
-    const rtId = payload?.results?.bindings?.[0]?.Rotten_Tomatoes_ID?.value;
-    return rtId ? `https://www.rottentomatoes.com/${rtId}` : null;
+    const urls = [];
+    (payload?.results?.bindings || []).forEach((binding) => {
+      const normalized = normalizeRottenTomatoesTitleUrl(binding?.Rotten_Tomatoes_ID?.value);
+      if (normalized && !urls.includes(normalized)) urls.push(normalized);
+    });
+    return urls;
   }
 
-  async function fetchTmdbWithCache(imdbId, titleData) {
-    const cached = await getSupplementalRatingsCache(imdbId);
-    if (cached && Object.prototype.hasOwnProperty.call(cached, 'tmdb')) return cached.tmdb;
+  async function fetchTmdbEntryWithCache(imdbId, titleData) {
+    const cached = await getSupplementalProviderCacheEntry(imdbId, 'tmdb');
+    if (cached && !(cached.data === null && cached.legacy)) {
+      return { data: cached.data, updatedAt: cached.fetchedAt };
+    }
 
     const tmdb = await fetchTmdbData(titleData);
-    await mergeSupplementalRatingsCache(imdbId, { tmdb });
-    return tmdb;
+    const saved = await setSupplementalProviderCacheEntry(imdbId, 'tmdb', tmdb);
+    return { data: tmdb, updatedAt: saved.fetchedAt };
   }
 
   async function fetchTmdbData(titleData) {
@@ -6326,18 +6586,23 @@ fragment ImdbReviewPick on ReviewsConnection {
     };
   }
 
-  async function fetchLetterboxdWithCache(imdbId) {
-    const cached = await getSupplementalRatingsCache(imdbId);
-    if (cached && Object.prototype.hasOwnProperty.call(cached, 'letterboxd')) {
-      const letterboxd = cached.letterboxd;
+  async function fetchLetterboxdEntryWithCache(imdbId) {
+    const cached = await getSupplementalProviderCacheEntry(imdbId, 'letterboxd');
+    if (cached && !(cached.data === null && cached.legacy)) {
+      const letterboxd = cached.data;
       const needsHistogram = shouldFetchLetterboxdHistogramData();
-      if (!needsHistogram || hasLetterboxdHistogramBins(letterboxd)) return letterboxd;
+      if (!needsHistogram || hasLetterboxdHistogramBins(letterboxd)) {
+        return { data: letterboxd, updatedAt: cached.fetchedAt };
+      }
     }
 
     const response = await fetchLetterboxdData(imdbId);
+    if (response.status === 'error') {
+      return { data: null, updatedAt: null };
+    }
     const letterboxd = response.status === 'ok' ? response.data : null;
-    await mergeSupplementalRatingsCache(imdbId, { letterboxd });
-    return letterboxd;
+    const saved = await setSupplementalProviderCacheEntry(imdbId, 'letterboxd', letterboxd);
+    return { data: letterboxd, updatedAt: saved.fetchedAt };
   }
 
   function shouldFetchLetterboxdHistogramData() {
@@ -6917,6 +7182,13 @@ query Unit3dImdbNames($ids: [ID!]!) {
     return Number.isFinite(parsed) ? parsed : Number.NaN;
   }
 
+  function parseOptionalIntCount(value) {
+    const text = String(value ?? '')
+      .replace(/,/g, '')
+      .trim();
+    return /^\d+$/.test(text) ? Number.parseInt(text, 10) : null;
+  }
+
   function parseCompactCount(value) {
     if (value === null || value === undefined) return 0;
     const text = String(value).replace(/,/g, '').trim();
@@ -7097,9 +7369,13 @@ query Unit3dImdbNames($ids: [ID!]!) {
     return match ? match[0].toLowerCase() : '';
   }
 
-  async function getCachedTitleData(imdbId) {
+  async function getCachedTitleRecord(imdbId) {
     if (!imdbId) return null;
-    return getCache(`${CACHE_PREFIX}${imdbId}`);
+    return getCacheRecord(`${CACHE_PREFIX}${imdbId}`);
+  }
+
+  async function getCachedTitleData(imdbId) {
+    return (await getCachedTitleRecord(imdbId))?.data || null;
   }
 
   async function buildCacheResponse(imdbId, requestId) {
@@ -7212,24 +7488,39 @@ query Unit3dImdbNames($ids: [ID!]!) {
     document.dispatchEvent(new CustomEvent(GENRE_EXPORT_UPDATE_EVENT, { detail: payload }));
   }
 
-  function buildRatingsSnapshot(imdbId, titleData, requestId = null, complete = true) {
+  function buildRatingsSnapshot(
+    imdbId,
+    titleData,
+    requestId = null,
+    complete = true,
+    titleUpdatedAt = null
+  ) {
     const imdbData = titleData ? extractImdbRatingsPayload(titleData) : null;
+    const imdbUpdatedAt =
+      imdbId === currentImdbId && currentTitleData ? currentTitleDataUpdatedAt : titleUpdatedAt;
     const providers = {
       imdb: imdbData
-        ? { data: imdbData, error: null, status: 'ready', updatedAt: Date.now() }
-        : { data: null, error: null, status: 'unavailable', updatedAt: Date.now() }
+        ? {
+            data: imdbData,
+            error: null,
+            status: 'ready',
+            updatedAt: Number.isFinite(imdbUpdatedAt) ? imdbUpdatedAt : null
+          }
+        : { data: null, error: null, status: 'unavailable', updatedAt: null }
     };
 
-    ['metacritic', 'rottenTomatoes', 'tmdb', 'letterboxd'].forEach((key) => {
-      const provider = currentSupplementalRatings[key];
-      if (!provider) return;
-      providers[key] = {
-        data: provider.data || null,
-        error: provider.error || null,
-        status: provider.status || (provider.data ? 'ready' : 'unavailable'),
-        updatedAt: provider.updatedAt || Date.now()
-      };
-    });
+    if (imdbId === currentImdbId) {
+      ['metacritic', 'rottenTomatoes', 'tmdb', 'letterboxd'].forEach((key) => {
+        const provider = currentSupplementalRatings[key];
+        if (!provider) return;
+        providers[key] = {
+          data: provider.data || null,
+          error: provider.error || null,
+          status: provider.status || (provider.data ? 'ready' : 'unavailable'),
+          updatedAt: Number.isFinite(provider.updatedAt) ? provider.updatedAt : null
+        };
+      });
+    }
 
     return {
       complete,
@@ -7254,27 +7545,41 @@ query Unit3dImdbNames($ids: [ID!]!) {
     };
   }
 
-  async function setCache(key, data) {
+  async function setCache(key, data, timestamp = Date.now()) {
     const serialized = JSON.stringify({
       data: LZString.compress(JSON.stringify(data)),
-      timestamp: Date.now()
+      timestamp
     });
     await GM.setValue(key, serialized);
   }
 
-  async function getCache(key) {
+  async function readCacheRecord(key) {
     const cached = await GM.getValue(key, null);
     if (!cached) return null;
 
     try {
       const cacheData = JSON.parse(cached);
       const parsed = JSON.parse(LZString.decompress(cacheData.data));
-      const ttl = getCacheDuration(key, parsed);
-      if (Date.now() - cacheData.timestamp < ttl) return parsed;
+      return {
+        data: parsed,
+        timestamp: Number.isFinite(cacheData.timestamp) ? cacheData.timestamp : null
+      };
     } catch (error) {
       console.warn('[UNIT3D IMDb Combined] cache parse failed', key, error);
     }
     return null;
+  }
+
+  async function getCacheRecord(key) {
+    const record = await readCacheRecord(key);
+    if (!record || !Number.isFinite(record.timestamp)) return null;
+    const ttl = getCacheDuration(key, record.data);
+    return Date.now() - record.timestamp < ttl ? record : null;
+  }
+
+  async function getCache(key) {
+    const record = await getCacheRecord(key);
+    return record ? record.data : null;
   }
 
   function getCacheDuration(key, data) {
