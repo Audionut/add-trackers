@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UNIT3D - IMDb Combined
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.1.9
+// @version      0.2.0
 // @description  Add IMDb-derived panels and shared IMDb cache/events to UNIT3D similar torrent pages using the UNIT3D layout change userscript.
 // @author       Audionut
 // @match        https://aither.cc/torrents/similar/1*
@@ -47,6 +47,7 @@
   const GENRE_STORAGE_PREFIX = 'unit3d_imdb_genres_';
   const GENRE_EXPORT_UPDATE_EVENT = 'unit3d:imdb-genres-ready';
   const SUPPLEMENTAL_CACHE_PREFIX = 'unit3d_imdb_supplemental_';
+  const ROTTEN_TOMATOES_CACHE_VERSION = 2;
   const METACRITIC_MUST_SEE_BADGE_URL =
     'https://www.metacritic.com/a/neutron/nodev4/images/logos/badge/must-see.svg';
   const UNIT3D_GENRE_IDS = {
@@ -6067,7 +6068,7 @@ fragment ImdbReviewPick on ReviewsConnection {
   async function fetchRottenTomatoesWithCache(imdbId) {
     const cached = await getSupplementalRatingsCache(imdbId);
     if (cached && Object.prototype.hasOwnProperty.call(cached, 'rottenTomatoes')) {
-      if (hasRequiredRottenTomatoesIconData(cached.rottenTomatoes)) return cached.rottenTomatoes;
+      if (isValidCachedRottenTomatoes(cached.rottenTomatoes)) return cached.rottenTomatoes;
     }
 
     const rottenTomatoes = await fetchRottenTomatoesData(imdbId);
@@ -6087,7 +6088,12 @@ fragment ImdbReviewPick on ReviewsConnection {
     const criticsScore = payload?.criticsScore || {};
     const audienceScore = payload?.audienceScore || {};
     const criticPercent = parsePercent(
-      getFirstValue(criticsScore.score, criticsScore.tomatometer, criticsScore.value)
+      getFirstValue(
+        criticsScore.scorePercent,
+        criticsScore.score,
+        criticsScore.tomatometer,
+        criticsScore.value
+      )
     );
     const criticAverage = parsePercent(
       getFirstValue(criticsScore.averageRating, criticsScore.averageScore)
@@ -6098,7 +6104,12 @@ fragment ImdbReviewPick on ReviewsConnection {
       criticsScore.count
     );
     const userPercent = parsePercent(
-      getFirstValue(audienceScore.score, audienceScore.popcornScore, audienceScore.value)
+      getFirstValue(
+        audienceScore.scorePercent,
+        audienceScore.score,
+        audienceScore.popcornScore,
+        audienceScore.value
+      )
     );
     const userAverage = parsePercent(
       getFirstValue(audienceScore.averageRating, audienceScore.averageScore)
@@ -6113,6 +6124,7 @@ fragment ImdbReviewPick on ReviewsConnection {
     const audienceStatus = getRottenTomatoesAudienceStatus(userPercent);
 
     return {
+      cacheVersion: ROTTEN_TOMATOES_CACHE_VERSION,
       consensus: doc.querySelector('#critics-consensus p')?.textContent?.trim() || '',
       critic: {
         certified: criticCertified,
@@ -6148,6 +6160,7 @@ fragment ImdbReviewPick on ReviewsConnection {
       criticsScore?.scoreIcon?.type,
       criticsScore?.scoreIcon?.tomatometer,
       criticsScore?.scoreSentiment,
+      criticsScore?.sentiment,
       criticsScore?.classification?.type,
       criticsScore?.classification
     );
@@ -6180,12 +6193,16 @@ fragment ImdbReviewPick on ReviewsConnection {
       .join(' ');
   }
 
-  function hasRequiredRottenTomatoesIconData(data) {
-    if (!data) return true;
-    return (
-      /^data:image\/png;base64,/i.test(data?.critic?.icon || '') &&
-      /^data:image\/svg\+xml;base64,/i.test(data?.user?.icon || '')
-    );
+  function isValidCachedRottenTomatoes(data) {
+    if (data === null) return true;
+    if (
+      !/^data:image\/png;base64,/i.test(data?.critic?.icon || '') ||
+      !/^data:image\/svg\+xml;base64,/i.test(data?.user?.icon || '')
+    ) {
+      return false;
+    }
+    if (data.cacheVersion === ROTTEN_TOMATOES_CACHE_VERSION) return true;
+    return Number.isFinite(data.critic?.percent) && Number.isFinite(data.user?.percent);
   }
 
   function getRottenTomatoesCriticIcon(percent, certified) {
@@ -6896,7 +6913,7 @@ query Unit3dImdbNames($ids: [ID!]!) {
   }
 
   function parsePercent(value) {
-    const parsed = Number.parseFloat(String(value || '').replace(/[^\d.]/g, ''));
+    const parsed = Number.parseFloat(String(value ?? '').replace(/[^\d.]/g, ''));
     return Number.isFinite(parsed) ? parsed : Number.NaN;
   }
 
