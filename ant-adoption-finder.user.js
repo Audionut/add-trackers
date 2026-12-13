@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT - Adoption cross-seed finder
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.2.8
+// @version      0.2.9
 // @description  Scan and filter ANT adoption torrents, then find filename and file-list matches on other trackers.
 // @author       Audionut with additions from Surferosa
 // @match        https://anthelion.me/torrents.php?type=adoption*
@@ -105,6 +105,12 @@
   const GRABBED_HIGHLIGHT_COLOR = 'rgba(46, 160, 67, 0.35)';
   const IGNORED_HIGHLIGHT_COLOR = 'rgba(140, 140, 140, 0.35)';
   const MAX_SCAN_PAGES = 30;
+  const ANT_ADOPTION_API_URL = 'https://anthelion.me/api.php';
+  const ANT_ADOPTION_API_LIMIT = 100;
+  const ANT_API_INTERVAL_MIN_SECONDS = 2;
+  const ANT_API_RATE_LIMIT_WINDOW_SECONDS = 10;
+  const ANT_API_RATE_LIMIT_RETRIES = 3;
+  const ANT_API_MAX_WAIT_MS = 60000;
   const ROW_DELAY_MIN_SECONDS = 30;
   const ADOPTION_SKIP_DELAY_MS = 5000;
   const ADOPTION_ACTION_LABELS = {
@@ -267,6 +273,13 @@
   `;
 
   const fields = {
+    ant_api_key: {
+      label: 'ANT API key',
+      type: 'text',
+      default: '',
+      tooltip:
+        'Anthelion API key with Search access (requires two-factor authentication on ANT). Used for adoption scans.'
+    },
     scan_page_count: {
       label: 'Adoption pages to scan',
       type: 'unsigned int',
@@ -274,9 +287,12 @@
       max: MAX_SCAN_PAGES
     },
     scan_delay_seconds: {
-      label: 'Delay between scanned pages',
+      label: 'API request interval in seconds',
       type: 'unsigned int',
-      default: 3
+      default: 3,
+      min: ANT_API_INTERVAL_MIN_SECONDS,
+      tooltip:
+        'Each key can make up to 5 requests every 10 seconds. Going over returns HTTP 429 "rate limit exceeded" with a Retry-After header, the number of seconds to wait before trying again.'
     },
     minimum_bounty_per_gib: {
       label: 'Minimum bounty per GiB',
@@ -766,6 +782,7 @@
   ]);
   const ANT_qui_CONFIG_FIELDS = new Set(['qui_ant_categories', 'qui_ant_tags', 'qui_skip_recheck']);
   const ADOPTION_FILTER_CONFIG_FIELDS = new Set([
+    'ant_api_key',
     'scan_page_count',
     'scan_delay_seconds',
     'minimum_bounty_per_gib',
@@ -822,12 +839,14 @@
     seedingFilter: 'seeding_filter'
   };
   const CONFIG_HELP_TEXT = {
-    scan_page_count: `Fetch this many ANT adoption pages, starting at page 1. The hard limit is ${MAX_SCAN_PAGES}.`,
-    scan_delay_seconds: 'Pause between adoption-page requests to reduce load on ANT.',
+    ant_api_key:
+      'Anthelion API key with Search access (requires two-factor authentication on ANT). Saved values are hidden when the settings panel opens.',
+    scan_page_count: `Fetch up to this many ANT adoption API pages of ${ANT_ADOPTION_API_LIMIT} results each (offset pagination). The hard limit is ${MAX_SCAN_PAGES}.`,
+    scan_delay_seconds: `Seconds between ANT adoption API requests. The minimum is ${ANT_API_INTERVAL_MIN_SECONDS}.`,
     minimum_bounty_per_gib:
       'Minimum Orbs per GiB. Rows at this value qualify when the revival bonus is included.',
     use_estimated_orbs_per_gib:
-      'Use listing age to estimate the revival bonus for filtering. Processing checks the current rate against the minimum.',
+      'Include the revival bonus from ANT API lastactivity (or listing age on unsaved/legacy rows) when filtering. Processing verifies the current rate from each torrent page.',
     minimum_bounty: 'Minimum total bounty. Zero disables this threshold.',
     minimum_combined_orbs:
       'Minimum bounty plus revival bonus, checked before each torrent search. Zero disables this threshold.',
@@ -1047,18 +1066,19 @@
     syncTrackerCredentialVisibility();
   }
 
-  function setupRowDelayMinimum() {
-    const node = GM_config.fields.row_delay_seconds?.node;
+  function setupFieldMinimum(field) {
+    const node = GM_config.fields[field]?.node;
     if (!node) return;
 
-    node.min = String(ROW_DELAY_MIN_SECONDS);
+    const { min } = fields[field];
+    node.min = String(min);
     if (node.dataset.antMinimumBound === '1') return;
     node.dataset.antMinimumBound = '1';
 
     const clampValue = () => {
       const value = Number.parseInt(node.value, 10);
-      if (Number.isFinite(value) && value < ROW_DELAY_MIN_SECONDS) {
-        node.value = String(ROW_DELAY_MIN_SECONDS);
+      if (Number.isFinite(value) && value < min) {
+        node.value = String(min);
       }
     };
 
@@ -1291,6 +1311,7 @@
       }
 
       #ANTAdoptionFilenameCrossSeedConfig input[type="text"],
+      #ANTAdoptionFilenameCrossSeedConfig input[type="password"],
       #ANTAdoptionFilenameCrossSeedConfig input[type="number"],
       #ANTAdoptionFilenameCrossSeedConfig input[type="unsigned int"],
       #ANTAdoptionFilenameCrossSeedConfig select {
@@ -1367,7 +1388,8 @@
           }
         }
         maskSensitiveConfigFields(doc);
-        setupRowDelayMinimum();
+        setupFieldMinimum('row_delay_seconds');
+        setupFieldMinimum('scan_delay_seconds');
         setupTrackerCredentialVisibility();
       },
       save: function () {
@@ -1480,6 +1502,7 @@
   let filteredScanRowData = new WeakMap();
   let filteredScanReferenceTime = null;
   let filteredScanActions = new Map();
+  let pageAntDownloadAuth = { authkey: '', torrentPass: '' };
   let cachedRowStatusRestoreQueue = Promise.resolve();
   let cachedRowStatusRestoreRequested = false;
   let cachedRowStatusRestoreRunning = false;
@@ -1610,12 +1633,18 @@
 
   function redactDebugUrl(value) {
     return String(value || '')
-      .replace(/([?&](?:apikey|api_token|passkey|authkey|torrent_pass)=)[^&#]*/gi, '$1[redacted]')
+      .replace(/([?&](?:api_?key|api_token|passkey|authkey|torrent_pass)=)[^&#]*/gi, '$1[redacted]')
       .replace(/(\/proxy\/)[^/?#]+/gi, '$1[redacted]')
       .replace(/(\/api\/proxy\/)[^/?#]+/gi, '$1[redacted]')
       .replace(/(\/api\/torrents\/)([^/?#]+)/gi, (match, prefix, segment) =>
         segment.toLowerCase() === 'filter' ? match : `${prefix}[redacted]`
       );
+  }
+
+  function sanitizeAntApiText(text, apiKey = '') {
+    let safe = redactDebugUrl(String(text || ''));
+    if (apiKey) safe = safe.replaceAll(apiKey, '[redacted]');
+    return safe;
   }
 
   function truncateDebugString(value) {
@@ -1757,6 +1786,10 @@
     return gibibytes;
   }
 
+  function getAntApiKey() {
+    return String(GM_config.get('ant_api_key') || '').trim();
+  }
+
   function getScanPageCount() {
     const value = Number.parseInt(GM_config.get('scan_page_count'), 10);
     return Math.min(MAX_SCAN_PAGES, Number.isFinite(value) && value > 0 ? value : 10);
@@ -1773,7 +1806,7 @@
 
   function getScanDelayMs() {
     const value = Number.parseInt(GM_config.get('scan_delay_seconds'), 10);
-    return (Number.isFinite(value) && value >= 0 ? value : 3) * 1000;
+    return (Number.isFinite(value) ? Math.max(value, ANT_API_INTERVAL_MIN_SECONDS) : 3) * 1000;
   }
 
   function getDefaultAdoptionFilterState() {
@@ -1907,8 +1940,8 @@
     return REVIVAL_BONUS_TIERS.find(([days]) => age >= days * 86400000)?.[1] ?? 0;
   }
 
-  function estimateAdoptionRevivalBonus(zeroSeed, listingTime, referenceTime) {
-    return zeroSeed ? revivalBonusForAge(referenceTime - listingTime) : 0;
+  function estimateAdoptionRevivalBonus(zeroSeed, activityTime, referenceTime) {
+    return zeroSeed ? revivalBonusForAge(referenceTime - activityTime) : 0;
   }
 
   function adoptionOrbsPerGib(bounty, bonus, sizeGiB) {
@@ -3466,59 +3499,375 @@
     return url.toString();
   }
 
-  function buildAdoptionScanPageUrl(pageNumber) {
-    const url = new URL(buildAdoptionPageUrl(pageNumber));
-    url.searchParams.set('order', 'Bounty');
-    url.searchParams.set('way', 'DESC');
-    return url.toString();
+  function buildAdoptionScanApiUrl(offset = 0) {
+    const params = new URLSearchParams({
+      action: 'search',
+      t: 'adoption',
+      o: 'json',
+      order: 'bounty',
+      way: 'desc',
+      limit: String(ANT_ADOPTION_API_LIMIT),
+      offset: String(offset)
+    });
+    return `${ANT_ADOPTION_API_URL}?${params}`;
   }
 
-  function parseScannedAdoptionPage(html) {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    const table = findAdoptionTable(doc);
-    if (!table) throw new Error('ANT response did not contain an adoption table.');
-    const sizeIndex = findAdoptionColumnIndex(table, 'size');
-    const bountyIndex = findAdoptionColumnIndex(table, 'bounty');
-    const timeIndex = findAdoptionColumnIndex(table, 'listing time');
-    const referenceTime = Date.now();
-    return [...table.querySelectorAll(FILTERABLE_ROW_SELECTOR)].map((row) => {
-      const torrentId = getRowTorrentId(row);
-      if (!torrentId) throw new Error('ANT adoption row did not contain a torrent download ID.');
-      const sizeGiB =
-        sizeIndex >= 0 && row.children[sizeIndex]
-          ? parseSizeToGiB(row.children[sizeIndex].textContent)
-          : null;
+  function parseNonNegativeInteger(value) {
+    if (typeof value === 'number') {
+      return Number.isSafeInteger(value) && value >= 0 ? value : null;
+    }
+    const text = String(value ?? '').trim();
+    const parsed = /^\d+$/.test(text) ? Number.parseInt(text, 10) : Number.NaN;
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+
+  // Tracker records began in July 2025; using the month's end keeps the inferred inactivity a minimum.
+  const TRACKER_RECORDS_BEGAN_BY_MS = Date.UTC(2025, 7, 1);
+  const MIN_API_ACTIVITY_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+  const API_ACTIVITY_ISO_PATTERN =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i;
+
+  function parseAntApiActivityTime(value, referenceTime) {
+    if (value === null) return TRACKER_RECORDS_BEGAN_BY_MS;
+    if (typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value.trim()))) {
+      const numeric = Number(value);
+      const ms = numeric >= 1e12 ? numeric : numeric * 1000;
+      return Number.isFinite(numeric) && ms >= MIN_API_ACTIVITY_TIMESTAMP_MS && ms < 1e14
+        ? ms
+        : Number.NaN;
+    }
+    const text = typeof value === 'string' ? value.trim() : '';
+    const match = text.match(API_ACTIVITY_ISO_PATTERN);
+    if (match) {
+      const [year, month, day, hour] = match.slice(1, 5).map(Number);
+      const date = new Date(Date.UTC(year, month - 1, day));
+      if (
+        hour > 23 ||
+        date.getUTCFullYear() !== year ||
+        date.getUTCMonth() !== month - 1 ||
+        date.getUTCDate() !== day
+      ) {
+        return Number.NaN;
+      }
+      const ms = match[7] ? `.${match[7].slice(0, 3).padEnd(3, '0')}` : '';
+      const zone = (match[8] || 'Z').replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
+      const timestamp = Date.parse(
+        `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${ms}${zone}`
+      );
+      return timestamp >= MIN_API_ACTIVITY_TIMESTAMP_MS ? timestamp : Number.NaN;
+    }
+    const relativeAge = text ? parseAdoptionListingAge(text) : Number.NaN;
+    return Number.isFinite(relativeAge) ? referenceTime - relativeAge : Number.NaN;
+  }
+
+  function isTruthyApiFlag(value) {
+    return value === true || value === 1 || /^(?:1|true)$/i.test(String(value ?? '').trim());
+  }
+
+  function normalizeApiStringList(value) {
+    const raw = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+    return raw.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+  }
+
+  const API_MEDIA_TOKEN_REPLACEMENTS = [
+    [/^blu[\s.-]?ray$/i, 'BluRay'],
+    [/^hd[\s.-]?dvd$/i, 'HDDVD'],
+    [/^laser[\s.-]?disc$/i, 'LaserDisc'],
+    [/^h[\s.-]?264$/i, 'H264'],
+    [/^h[\s.-]?265$/i, 'H265'],
+    [/^vc[\s.-]?1$/i, 'VC1'],
+    [/^mpeg[\s.-]?2$/i, 'MPEG2'],
+    [/^mpeg[\s.-]?1$/i, 'MPEG1'],
+    [/^e[\s.-]?ac[\s.-]?3$/i, 'EAC3'],
+    [/^ac[\s.-]?3$/i, 'AC3'],
+    [/^dts(?:[\s.-]?hd)?[\s.-]?ma$/i, 'DTSMA'],
+    [/^no[\s.-]?audio$/i, 'NoAudio']
+  ];
+
+  function normalizeApiMediaToken(value, isContainer = false) {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    if (isContainer) {
+      const normalized = text.replace(/^\./, '').toLowerCase();
+      return VIDEO_EXTENSIONS.has(normalized) ? normalized.toUpperCase() : text;
+    }
+    return API_MEDIA_TOKEN_REPLACEMENTS.find(([pattern]) => pattern.test(text))?.[1] || text;
+  }
+
+  function formatBytesForDisplay(bytes) {
+    if (bytes === null) return '';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+    let value = bytes;
+    let unitIndex = 0;
+    while (value >= 1024 && unitIndex < units.length - 1) {
+      value /= 1024;
+      unitIndex += 1;
+    }
+    return `${unitIndex === 0 ? value : value.toFixed(2)} ${units[unitIndex]}`;
+  }
+
+  function formatIsoTimeForDisplay(timestamp) {
+    if (!Number.isFinite(timestamp)) return '';
+    const iso = new Date(timestamp).toISOString();
+    return `<time datetime="${escapeHtml(iso)}" title="${escapeHtml(iso)}">${escapeHtml(`${iso.slice(0, 16).replace('T', ' ')} UTC`)}</time>`;
+  }
+
+  function extractAntApiIds(item) {
+    let groupId = '';
+    let torrentId = '';
+    for (const candidate of [item?.adoptUrl, item?.guid]) {
+      if (!candidate) continue;
+      try {
+        const params = new URL(String(candidate), 'https://anthelion.me').searchParams;
+        const tid = params.get('torrentid') || '';
+        const gid = params.get('id') || '';
+        if (!torrentId && /^\d+$/.test(tid)) torrentId = tid;
+        if (!groupId && /^\d+$/.test(gid)) groupId = gid;
+      } catch {
+        // Ignore malformed URLs.
+      }
+    }
+    for (const candidate of [item?.torrentId, item?.torrentid, item?.id]) {
+      const value = String(candidate ?? '').trim();
+      if (!torrentId && /^\d+$/.test(value)) torrentId = value;
+    }
+    if (!torrentId && item?.link) {
+      try {
+        const id = new URL(String(item.link), 'https://anthelion.me').searchParams.get('id') || '';
+        if (/^\d+$/.test(id)) torrentId = id;
+      } catch {
+        // Ignore malformed URLs.
+      }
+    }
+    return { groupId, torrentId };
+  }
+
+  const ADOPTION_TABLE_COLUMN_PATTERNS = [
+    ['bounty', /bounty/],
+    ['size', /size/],
+    ['listing-time', /listing time|listed/],
+    ['torrent', /torrent|name/],
+    ['files', /file/],
+    ['grabs', /snatch|grab/],
+    ['seeders', /seed/],
+    ['leechers', /leech/],
+    ['time', /time|age/]
+  ];
+
+  function getAdoptionTableColumns(table = findAdoptionTable(document)) {
+    const header = getTableHeaderRow(table);
+    const cells = [...(header?.children || [])].filter(
+      (cell) =>
+        !cell.classList?.contains(BOUNTY_GIB_COLUMN_CLASS) &&
+        !cell.classList?.contains(ESTIMATED_ORBS_GIB_COLUMN_CLASS) &&
+        !cell.classList?.contains(ACTION_COLUMN_CLASS)
+    );
+    if (!cells.length) {
+      return ['torrent', 'size', 'bounty', 'listing-time'].map((kind) => ({ kind, colspan: 1 }));
+    }
+    const columns = cells.map((cell) => {
+      const label =
+        `${cell.textContent || ''} ${cell.getAttribute?.('title') || ''} ${cell.querySelector?.('[title]')?.getAttribute?.('title') || ''}`
+          .trim()
+          .toLowerCase();
+      const colspan = Math.max(1, Number.parseInt(cell.getAttribute?.('colspan'), 10) || 1);
+      const kind =
+        ADOPTION_TABLE_COLUMN_PATTERNS.find(([, pattern]) => pattern.test(label))?.[0] || 'blank';
+      return { kind, colspan };
+    });
+    if (!columns.some((column) => column.kind === 'torrent')) {
+      const fallbackIndex = columns.findIndex((column) => column.kind === 'blank');
+      columns[fallbackIndex >= 0 ? fallbackIndex : 0].kind = 'torrent';
+    }
+    return columns;
+  }
+
+  function buildAdoptionApiRowHtml(rowInfo, columns) {
+    const titleHtml = `<a href="torrents.php?id=${rowInfo.groupId}&amp;torrentid=${rowInfo.torrentId}">${escapeHtml(rowInfo.title)}</a>`;
+    const yearSuffix =
+      rowInfo.year && !rowInfo.title.includes(`[${rowInfo.year}]`) ? ` [${rowInfo.year}]` : '';
+    const editionHtml = rowInfo.editionParts.length
+      ? ` - ${escapeHtml(rowInfo.editionParts.join(' / '))}`
+      : '';
+    const tagsHtml = `<div class="tags">${rowInfo.tags
+      .map(
+        (tag) => `<a href="torrents.php?taglist=${encodeURIComponent(tag)}">${escapeHtml(tag)}</a>`
+      )
+      .join(', ')}</div>`;
+    const badgesHtml = `${rowInfo.seeding ? ' <strong class="torrent_label tl_seeding">Seeding</strong>' : ''}${rowInfo.trumpable ? ' <strong class="torrent_label tl_trumpable">Trumpable</strong>' : ''}`;
+    const cellTemplates = {
+      torrent: [
+        'big_info',
+        `<div class="group_info"><span class="torrent_links_block">[<a href="torrents.php?action=download&amp;id=${rowInfo.torrentId}" title="Download">DL</a>]</span> ${titleHtml}${escapeHtml(yearSuffix)}${editionHtml}${tagsHtml}${badgesHtml}</div>`
+      ],
+      size: ['number_column nobr', escapeHtml(formatBytesForDisplay(rowInfo.sizeBytes))],
+      bounty: [
+        'number_column',
+        escapeHtml(rowInfo.bounty === null ? '' : rowInfo.bounty.toLocaleString())
+      ],
+      'listing-time': ['nobr', formatIsoTimeForDisplay(rowInfo.listingTime)],
+      files: ['number_column', rowInfo.fileCount === null ? '' : String(rowInfo.fileCount)],
+      grabs: ['number_column', rowInfo.grabs === null ? '' : String(rowInfo.grabs)],
+      seeders: ['number_column', String(rowInfo.seeders)],
+      leechers: ['number_column', rowInfo.leechers === null ? '' : String(rowInfo.leechers)],
+      time: ['nobr', formatIsoTimeForDisplay(rowInfo.pubTime)]
+    };
+    const cells = columns.map(({ kind, colspan }) => {
+      const colspanAttr = colspan > 1 ? ` colspan="${colspan}"` : '';
+      const template = cellTemplates[kind];
+      return template
+        ? `<td class="${template[0]}"${colspanAttr}>${template[1]}</td>`
+        : `<td${colspanAttr}></td>`;
+    });
+    const activityTitle = rowInfo.unseenSinceRecordsBegan
+      ? ' title="No seed seen since tracker records began in July 2025. The exact last-seen date is unknown."'
+      : '';
+    return `<tr class="torrent torrent_row${rowInfo.zeroSeed ? ' zeroseed' : ''}"${activityTitle}>${cells.join('')}</tr>`;
+  }
+
+  function parseScannedAdoptionApiResponse(
+    payload,
+    columns = getAdoptionTableColumns(),
+    referenceTime = Date.now()
+  ) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('ANT adoption API returned an unexpected response.');
+    }
+    const responseMeta =
+      payload.response && typeof payload.response === 'object' && !Array.isArray(payload.response)
+        ? payload.response
+        : null;
+    const rawItems = Array.isArray(payload.item)
+      ? payload.item
+      : payload.item && typeof payload.item === 'object'
+        ? [payload.item]
+        : null;
+    if (rawItems === null) {
+      throw new Error('ANT adoption API response did not contain an item list.');
+    }
+    const total = parseNonNegativeInteger(responseMeta?.total ?? payload.total);
+    const entries = rawItems.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error('ANT adoption API returned an invalid item entry.');
+      }
+      const { groupId, torrentId } = extractAntApiIds(item);
+      if (!torrentId) throw new Error('ANT adoption API item did not contain a torrent ID.');
+      if (!groupId) throw new Error('ANT adoption API item did not contain a group ID.');
+      const title = String(item.title || item.fileName || `Torrent ${torrentId}`).trim();
+      const year =
+        String(item.year ?? '')
+          .trim()
+          .match(/^\d{4}$/)?.[0] || '';
+      const sizeBytes = parseNonNegativeInteger(item.size);
+      const sizeGiB = sizeBytes === null ? null : sizeBytes / 1024 ** 3;
       const bounty =
-        bountyIndex >= 0 && row.children[bountyIndex]
-          ? parseBounty(row.children[bountyIndex].textContent)
-          : null;
-      const zeroSeed = row.classList?.contains('zeroseed') === true;
+        typeof item.bounty === 'number'
+          ? Number.isFinite(item.bounty)
+            ? item.bounty
+            : null
+          : typeof item.bounty === 'string' && item.bounty.trim()
+            ? parseBounty(item.bounty)
+            : null;
+      const seeding = isTruthyApiFlag(item.youSeed);
+      const seeders = parseNonNegativeInteger(item.seeders) ?? (seeding ? 1 : 0);
+      const zeroSeed = seeders === 0 && !seeding;
+      const listingTime = item.listedAt ? Date.parse(String(item.listedAt)) : Number.NaN;
+      const lastActivity = item.lastactivity === undefined ? item.lastActivity : item.lastactivity;
+      const lastActivityTime = parseAntApiActivityTime(lastActivity, referenceTime);
+      const pubTime = item.pubDate ? Date.parse(String(item.pubDate)) : Number.NaN;
+      const flags = normalizeApiStringList(item.flags);
+      const trumpable =
+        isTruthyApiFlag(item.trumpable) || flags.some((flag) => /^trumpable$/i.test(flag));
+      const rawReleaseGroup = String(item.releaseGroup ?? '').trim();
+      const releaseGroup =
+        rawReleaseGroup && !RELEASE_GROUP_MARKER.test(rawReleaseGroup) ? rawReleaseGroup : '';
+      const subbing = String(item.subbing ?? '').trim();
+      const hasSubs = Boolean(subbing) && !/^(?:none|no|false|0)$/i.test(subbing);
+      const editionParts = [
+        normalizeApiMediaToken(item.resolution),
+        normalizeApiMediaToken(item.media),
+        normalizeApiMediaToken(item.codec),
+        normalizeApiMediaToken(item.audioFormat),
+        ...normalizeApiStringList(item.language).map((language) =>
+          normalizeApiMediaToken(language)
+        ),
+        ...(hasSubs
+          ? /^(?:yes|true|1|subs?)$/i.test(subbing)
+            ? ['Subs']
+            : /\bsubs?\b/i.test(subbing)
+              ? [subbing]
+              : ['Subs', subbing]
+          : []),
+        ...flags.filter((flag) => !/^trumpable$/i.test(flag)),
+        normalizeApiMediaToken(item.container, true),
+        releaseGroup
+      ].filter(Boolean);
+      const tags = normalizeApiStringList(item.tags);
+      const metadata = [
+        title,
+        year ? `[${year}]` : '',
+        editionParts.join(' / '),
+        tags.join(' '),
+        seeding ? 'Seeding' : '',
+        trumpable ? 'Trumpable' : ''
+      ]
+        .filter(Boolean)
+        .join(' ');
       return {
         bounty,
         estimatedRevivalBonus: estimateAdoptionRevivalBonus(
           zeroSeed,
-          parseAdoptionListingTime(row.children[timeIndex], referenceTime),
+          lastActivityTime,
           referenceTime
         ),
-        html: row.outerHTML,
-        metadata: getAdoptionRowMetadata(row),
-        releaseGroup: getAdoptionReleaseGroup(row),
-        seeding: isAdoptionRowSeeding(row),
+        html: buildAdoptionApiRowHtml(
+          {
+            bounty,
+            editionParts,
+            fileCount: parseNonNegativeInteger(item.fileCount),
+            grabs: parseNonNegativeInteger(item.grabs),
+            groupId,
+            leechers: parseNonNegativeInteger(item.leechers),
+            listingTime,
+            pubTime,
+            seeding,
+            seeders,
+            sizeBytes,
+            tags,
+            title,
+            torrentId,
+            trumpable,
+            unseenSinceRecordsBegan: zeroSeed && lastActivity === null,
+            year,
+            zeroSeed
+          },
+          columns
+        ),
+        metadata,
+        releaseGroup,
+        seeding,
         sizeGiB,
         torrentId,
-        trumpable: isTrumpableRow(row),
+        trumpable,
         zeroSeed
       };
     });
+    return { entries, total };
   }
 
   async function scanAdoptionPages(button, untilMinimumBounty = false) {
+    const apiKey = getAntApiKey();
+    if (!apiKey) {
+      throw new Error(
+        'Set your ANT API key (with Search access) in Settings before starting a scan.'
+      );
+    }
     const minimumBounty = getMinimumBounty();
     if (untilMinimumBounty && minimumBounty <= 0) {
       throw new Error('Set Minimum bounty above zero before starting a bounty-limited scan.');
     }
     const pageLimit = untilMinimumBounty ? MAX_SCAN_PAGES : getScanPageCount();
-    const delayMs = getScanDelayMs();
+    const tableColumns = getAdoptionTableColumns();
     const rows = [];
     let pageCount = 0;
     let previousBounty = Number.POSITIVE_INFINITY;
@@ -3530,11 +3879,25 @@
           : `Scanning adoption page ${index}/${pageLimit}...`;
         if (button) button.textContent = progress;
 
-        const url = buildAdoptionScanPageUrl(index);
-        const html = await requestAntPage(url, `ANT page ${index}`);
-        const pageRows = parseScannedAdoptionPage(html);
+        const offset = (index - 1) * ANT_ADOPTION_API_LIMIT;
+        const url = buildAdoptionScanApiUrl(offset);
+        const payload = await requestAntAdoptionApiPage(
+          url,
+          apiKey,
+          `ANT adoption API page ${index}`,
+          button
+        );
+        const { entries: pageRows, total } = parseScannedAdoptionApiResponse(payload, tableColumns);
+        if (
+          total !== null &&
+          pageRows.length < ANT_ADOPTION_API_LIMIT &&
+          offset + pageRows.length < total
+        ) {
+          throw new Error('ANT adoption API returned an incomplete page.');
+        }
         pageCount = index;
 
+        let reachedBoundary = false;
         if (untilMinimumBounty) {
           if (pageRows.some((entry) => entry.bounty === null)) {
             throw new Error(`ANT page ${index} contained a row without a readable bounty.`);
@@ -3547,12 +3910,15 @@
           }
           const boundary = pageRows.findIndex((entry) => entry.bounty < minimumBounty);
           rows.push(...(boundary >= 0 ? pageRows.slice(0, boundary) : pageRows));
-          if (boundary >= 0 || pageRows.length === 0) break;
+          reachedBoundary = boundary >= 0;
         } else {
           rows.push(...pageRows);
         }
 
-        if (index < pageLimit && delayMs > 0) await sleep(delayMs);
+        const exhausted =
+          pageRows.length < ANT_ADOPTION_API_LIMIT ||
+          (total !== null && offset + pageRows.length >= total);
+        if (reachedBoundary || exhausted) break;
       }
 
       const seen = new Set();
@@ -3569,7 +3935,7 @@
         pageCount,
         scanMode: untilMinimumBounty ? 'minimum-bounty' : 'page-count',
         minimumBounty: untilMinimumBounty ? minimumBounty : 0,
-        sourceUrl: buildAdoptionScanPageUrl(1),
+        sourceUrl: buildAdoptionScanApiUrl(0),
         rows: deduplicatedRows.map((entry) => entry.html),
         rowData: deduplicatedRows.map((entry, originalIndex) => ({
           bounty: entry.bounty,
@@ -3604,6 +3970,10 @@
 
   function startAdoptionScan(button, untilMinimumBounty = false) {
     if (adoptionScanRunning) return;
+    if (!getAntApiKey()) {
+      alert('Set your ANT API key (with Search access) in Settings before starting a scan.');
+      return;
+    }
     if (untilMinimumBounty && getMinimumBounty() <= 0) {
       alert('Set Minimum bounty above zero in Settings before starting this scan.');
       return;
@@ -3926,6 +4296,7 @@
     }
 
     const header = getTableHeaderRow(table);
+    captureAntDownloadAuth(document);
     let body = table.tBodies[0];
     if (!body) body = table.createTBody();
     adoptionFilterState ||= getDefaultAdoptionFilterState();
@@ -4051,7 +4422,8 @@
       link.href = 'javascript:void(0)';
       link.textContent = label;
       if (label === ESTIMATED_ORBS_GIB_LABEL) {
-        link.title = 'Estimated bounty plus revival bonus per GiB, using the saved listing age';
+        link.title =
+          'Estimated bounty plus revival bonus per GiB (from ANT API lastactivity on scans, or listing age on unsaved/legacy rows). Torrents with no seed seen since tracker records began in July 2025 use the minimum inactivity that implies.';
       }
       cell.appendChild(link);
       header.appendChild(cell);
@@ -4984,6 +5356,97 @@
     return html;
   }
 
+  // ponytail: paces this tab only; other tabs sharing the key rely on the 429 retry.
+  let nextAntApiRequestAt = 0;
+  let antApiRetryAfterAt = 0;
+
+  async function fetchAntAdoptionApi(url, apiKey, pageDescription, button) {
+    const pageWindow = typeof unsafeWindow === 'undefined' ? globalThis : unsafeWindow;
+    const progressText = button?.textContent;
+    for (let attempt = 0; ; attempt += 1) {
+      const waitMs = Math.max(nextAntApiRequestAt, antApiRetryAfterAt) - Date.now();
+      const serverWaitMs = antApiRetryAfterAt - Date.now();
+      if (serverWaitMs > ANT_API_MAX_WAIT_MS) {
+        throw new Error(
+          `${pageDescription} was not requested: ANT API rate limit exceeded. Try again in ${Math.ceil(serverWaitMs / 1000)} seconds.`
+        );
+      }
+      if (waitMs > 0) {
+        await sleepWithButtonCountdown(waitMs, button, `for ${pageDescription}`);
+        if (button) button.textContent = progressText;
+      }
+      nextAntApiRequestAt = Date.now() + getScanDelayMs();
+      debugLog('ANT API request', { url, attempt });
+      const response = await pageWindow.fetch(url, {
+        mode: 'same-origin',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+          'X-API-Key': apiKey
+        },
+        signal: pageWindow.AbortSignal.timeout(30000)
+      });
+      if (response.status === 429) {
+        const retryAfterSeconds =
+          parseNonNegativeInteger(response.headers.get('Retry-After')) ??
+          ANT_API_RATE_LIMIT_WINDOW_SECONDS;
+        antApiRetryAfterAt = Date.now() + retryAfterSeconds * 1000;
+        if (retryAfterSeconds * 1000 > ANT_API_MAX_WAIT_MS) {
+          throw new Error(
+            `${pageDescription}: ANT API rate limit exceeded. Try again in ${retryAfterSeconds} seconds.`
+          );
+        }
+        if (attempt < ANT_API_RATE_LIMIT_RETRIES) continue;
+      }
+      return { response, text: await response.text() };
+    }
+  }
+
+  async function requestAntAdoptionApiPage(url, apiKey, pageDescription, button) {
+    let response;
+    let text;
+    try {
+      ({ response, text } = await fetchAntAdoptionApi(url, apiKey, pageDescription, button));
+    } catch (error) {
+      if (apiKey && String(error?.message || '').includes(apiKey)) {
+        throw new Error(sanitizeAntApiText(error.message, apiKey));
+      }
+      throw error;
+    }
+    debugLog('ANT API response', {
+      url,
+      finalUrl: response.url,
+      status: response.status,
+      responseLength: text.length
+    });
+    let payload = null;
+    try {
+      payload = JSON.parse(text);
+    } catch (error) {
+      if (response.ok) {
+        throw new SyntaxError(
+          `${pageDescription} returned invalid JSON: ${sanitizeAntApiText(error.message || error, apiKey)}`
+        );
+      }
+    }
+    const apiError =
+      typeof payload?.error === 'string' && payload.error.trim()
+        ? sanitizeAntApiText(payload.error.trim().replace(/\.+$/, ''), apiKey)
+        : '';
+    if (!response.ok || payload?.status === 'failure' || apiError) {
+      const detail = apiError ? `: ${apiError}` : '';
+      const advice =
+        response.status === 401 || response.status === 403
+          ? ' Check your ANT API key in Settings, ensure it has Search access, and confirm two-factor authentication is enabled on your ANT account.'
+          : response.status === 429
+            ? ' ANT API rate limit exceeded (5 requests per 10 seconds). Increase API request interval in Settings or try again later.'
+            : '';
+      throw new Error(`${pageDescription} returned HTTP ${response.status}${detail}.${advice}`);
+    }
+    return payload;
+  }
+
   function gmRequest(options) {
     return new Promise((resolve, reject) => {
       debugLog('HTTP request', {
@@ -5133,10 +5596,43 @@
     return href.match(/[?&]id=(\d+)/)?.[1] || null;
   }
 
+  function captureAntDownloadAuthFromUrl(href) {
+    if (!href || (pageAntDownloadAuth.authkey && pageAntDownloadAuth.torrentPass)) return;
+    try {
+      const params = new URL(String(href).replaceAll('&amp;', '&'), globalThis.location.origin)
+        .searchParams;
+      pageAntDownloadAuth.authkey ||= params.get('authkey') || '';
+      pageAntDownloadAuth.torrentPass ||= params.get('torrent_pass') || '';
+    } catch {
+      // Ignore malformed download URLs.
+    }
+  }
+
+  function captureAntDownloadAuth(root) {
+    for (const link of root?.querySelectorAll?.('a[href*="torrents.php?action=download"]') || []) {
+      captureAntDownloadAuthFromUrl(link.getAttribute?.('href'));
+      if (pageAntDownloadAuth.authkey && pageAntDownloadAuth.torrentPass) return;
+    }
+  }
+
+  function captureAntDownloadAuthFromHtml(html) {
+    for (const match of String(html || '').matchAll(/torrents\.php\?action=download[^"'<>\s]+/gi)) {
+      captureAntDownloadAuthFromUrl(match[0]);
+      if (pageAntDownloadAuth.authkey && pageAntDownloadAuth.torrentPass) return;
+    }
+  }
+
   function getRowDownloadUrl(row) {
     const download = row.querySelector('a[href*="torrents.php?action=download"][href*="id="]');
     if (!download) return '';
-    return new URL(download.getAttribute('href'), globalThis.location.origin).href;
+    const url = new URL(download.getAttribute('href'), globalThis.location.origin);
+    if (!url.searchParams.has('authkey') && pageAntDownloadAuth.authkey) {
+      url.searchParams.set('authkey', pageAntDownloadAuth.authkey);
+    }
+    if (!url.searchParams.has('torrent_pass') && pageAntDownloadAuth.torrentPass) {
+      url.searchParams.set('torrent_pass', pageAntDownloadAuth.torrentPass);
+    }
+    return url.href;
   }
 
   function isTrumpableRow(row) {
@@ -5485,6 +5981,7 @@
     if (!groupId) throw new Error(`Missing ANT group ID for torrent ${torrentId}.`);
     const url = `https://anthelion.me/torrents.php?id=${encodeURIComponent(groupId)}&torrentid=${encodeURIComponent(torrentId)}`;
     const html = await requestAntPage(url, `ANT torrent ${torrentId}`);
+    captureAntDownloadAuthFromHtml(html);
     return new DOMParser().parseFromString(html, 'text/html');
   }
 

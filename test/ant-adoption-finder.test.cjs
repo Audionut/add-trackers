@@ -97,6 +97,7 @@ const instrumented = source
     getCachedRowStatusRestoreQueue() { return cachedRowStatusRestoreQueue; },
     getRowsForCachedDataRestore,
     getActiveAdoptionReadyFlow,
+    getRowDownloadUrl,
     getRows,
     getScanPageCount,
     getTrackerDefinitions,
@@ -146,9 +147,17 @@ const instrumented = source
       filteredScanCachedValue = null;
       filteredScanLegacyCacheChecked = false;
     },
+    resetAntApiPacing() {
+      nextAntApiRequestAt = 0;
+      antApiRetryAfterAt = 0;
+    },
+    resetPageAntDownloadAuth() {
+      pageAntDownloadAuth = { authkey: '', torrentPass: '' };
+    },
     renderCachedTrackerRow,
     restoreMaskedSensitiveFieldsForSave,
     restoreCachedRowStatuses,
+    restoreSavedScanMetadata,
     runquiCrossSeedFollowup,
     run,
     saveFilteredScan,
@@ -511,6 +520,7 @@ const context = {
         ok: response.status >= 200 && response.status < 300,
         status: response.status,
         url,
+        headers: new Headers(response.headers),
         async text() {
           return response.responseText;
         }
@@ -533,6 +543,30 @@ const context = {
 
 vm.runInNewContext(instrumented, context, { filename: scriptPath });
 const api = context.__antAdoptionFinderPlusTests;
+
+async function withInstantTimers(run) {
+  const previousSetTimeout = context.setTimeout;
+  const delays = [];
+  context.setTimeout = (callback, delay) => {
+    delays.push(delay);
+    queueMicrotask(callback);
+  };
+  try {
+    await run();
+    return delays.reduce((total, delay) => total + delay, 0);
+  } finally {
+    context.setTimeout = previousSetTimeout;
+  }
+}
+
+async function runAdoptionScan(...args) {
+  api.resetAntApiPacing();
+  try {
+    return await withInstantTimers(() => api.scanAdoptionPages(...args));
+  } finally {
+    api.resetAntApiPacing();
+  }
+}
 
 function createRow({
   bounty = 1500000,
@@ -743,87 +777,64 @@ function createAntquiItem({ state = 'stalledUP' } = {}) {
   };
 }
 
-function createScannedDocument(entries) {
-  const createCell = (textContent) => ({
-    classList: { contains: () => false },
-    querySelector: () => null,
-    textContent
+function createAdoptionApiItem({
+  id,
+  groupId = '45',
+  bounty = 1000,
+  size = 1024 ** 3,
+  seeders = 0,
+  youSeed = false,
+  listedAt = '',
+  lastactivity = undefined,
+  lastActivity = undefined,
+  title = `Example ${id}`,
+  year = 2020,
+  resolution = '1080p',
+  media = 'WEB',
+  codec = 'H264',
+  audioFormat = 'EAC3',
+  container = 'MKV',
+  language = 'English',
+  subbing = '',
+  flags = [],
+  releaseGroup = '',
+  tags = [],
+  link = '',
+  trumpable = false
+} = {}) {
+  const item = {
+    title,
+    year,
+    guid: `https://anthelion.me/torrents.php?id=${groupId}&torrentid=${id}`,
+    adoptUrl: `https://anthelion.me/torrents.php?id=${groupId}&torrentid=${id}`,
+    size,
+    bounty,
+    seeders,
+    youSeed,
+    resolution,
+    media,
+    codec,
+    audioFormat,
+    container,
+    language,
+    flags,
+    tags
+  };
+  if (listedAt) item.listedAt = listedAt;
+  if (lastactivity !== undefined) item.lastactivity = lastactivity;
+  if (lastActivity !== undefined) item.lastActivity = lastActivity;
+  if (subbing) item.subbing = subbing;
+  if (releaseGroup) item.releaseGroup = releaseGroup;
+  if (link) item.link = link;
+  if (trumpable) item.trumpable = true;
+  return item;
+}
+
+function createAdoptionApiResponse(items, { offset = 0, total = items.length } = {}) {
+  return JSON.stringify({
+    response: { offset, total },
+    item: items.map((entry) => createAdoptionApiItem(entry))
   });
-  const header = {
-    children: [
-      createCell('Torrent'),
-      createCell('Size'),
-      createCell('Bounty'),
-      createCell('Listing Time')
-    ],
-    textContent: 'Torrent Size Bounty Listing Time'
-  };
-  const table = {
-    querySelector() {
-      return header;
-    },
-    querySelectorAll() {
-      return rows;
-    }
-  };
-  const rows = entries.map(
-    ({
-      id,
-      html,
-      bounty = 1000,
-      age = '',
-      size = '1 GiB',
-      zeroSeed = true,
-      title,
-      edition,
-      badges = []
-    }) => ({
-      children: [
-        createCell('Torrent'),
-        createCell(size),
-        createCell(String(bounty)),
-        createCell(age)
-      ],
-      childNodes: [{ nodeType: 3, nodeValue: `Torrent 1 GiB ${bounty}` }],
-      classList: { contains: (className) => zeroSeed && className === 'zeroseed' },
-      closest() {
-        return table;
-      },
-      outerHTML: html,
-      querySelector(selector) {
-        if (selector === '.group_info' && !title && edition) {
-          return { firstChild: { nodeType: 3, textContent: edition } };
-        }
-        if (selector.includes('torrents.php?id=')) {
-          if (!title) return null;
-          const labels = badges.map((textContent) => ({
-            nodeType: 1,
-            textContent,
-            matches: (selector) => selector.includes('.torrent_label')
-          }));
-          const nextSibling = [{ nodeType: 3, textContent: edition }, ...labels].reduceRight(
-            (nextSibling, node) => ({ ...node, nextSibling }),
-            null
-          );
-          return { nodeType: 1, textContent: title, nextSibling };
-        }
-        if (!selector.includes('torrents.php?action=download')) return null;
-        return {
-          getAttribute() {
-            return `torrents.php?action=download&id=${id}`;
-          }
-        };
-      }
-    })
-  );
-  return {
-    querySelector() {
-      return rows[0] || null;
-    },
-    querySelectorAll() {
-      return [table];
-    }
-  };
 }
 
 function createFilteredScan(rows, overrides = {}) {
@@ -888,7 +899,7 @@ test('retains the original settings and cache identity', () => {
   assert.match(source, /const SCRIPT_PREFIX = 'ant-adoption-filename-cross-seed';/);
   assert.match(source, /id: 'ANTAdoptionFilenameCrossSeedConfig'/);
   assert.match(source, /\/\/ @name\s+ANT - Adoption cross-seed finder/);
-  assert.match(source, /\/\/ @version\s+0\.2\.8/);
+  assert.match(source, /\/\/ @version\s+0\.2\.9/);
 });
 
 test('parses ANT sizes into GiB', () => {
@@ -1013,6 +1024,27 @@ test('masks an embedded qui proxy token without hiding an ordinary base URL', ()
   assert.equal(node.dataset.antSecretEdited, '0');
   assert.equal(node.autocomplete, '');
   assert.equal(node.title, '');
+
+  const antKeyNode = {
+    autocomplete: '',
+    dataset: {},
+    title: '',
+    type: 'text',
+    value: '',
+    addEventListener() {}
+  };
+  context.GM_config.fields.ant_api_key = { node: antKeyNode };
+  configValues.set('ant_api_key', 'ant-secret-key');
+  antKeyNode.value = 'ant-secret-key';
+  api.maskSensitiveConfigFields(null);
+  assert.equal(antKeyNode.value, '[saved value hidden]');
+  assert.equal(antKeyNode.type, 'password');
+  assert.equal(antKeyNode.dataset.antSecretMasked, '1');
+  api.restoreMaskedSensitiveFieldsForSave();
+  assert.equal(antKeyNode.value, 'ant-secret-key');
+  assert.equal(antKeyNode.dataset.antSecretMasked, '0');
+  delete context.GM_config.fields.ant_api_key;
+  configValues.delete('ant_api_key');
 
   delete context.GM_config.fields.qui_base_url;
   configValues.set('qui_base_url', '');
@@ -5487,14 +5519,10 @@ test('a triggered scan stays on the current page and locks Open last scan until 
   documentNodes.set('#ant-adoption-scan', fixedButton);
   documentNodes.set('#ant-adoption-scan-bounty', bountyButton);
   documentNodes.set('#ant-adoption-open-last-scan', openLastScanButton);
+  configValues.set('ant_api_key', 'test-ant-key');
   configValues.set('scan_page_count', 1);
-  configValues.set('scan_delay_seconds', 0);
   configValues.set('minimum_bounty', 500);
   api.saveFilteredScan(createFilteredScan(['<tr>previous scan</tr>']));
-  parsedDocuments.set(
-    'current-page-scan',
-    createScannedDocument([{ id: '901', html: '<tr>current scan</tr>' }])
-  );
   let openCalls = 0;
   context.window = {
     open() {
@@ -5504,7 +5532,7 @@ test('a triggered scan stays on the current page and locks Open last scan until 
   requestResponses = [
     {
       status: 200,
-      responseText: 'current-page-scan',
+      responseText: createAdoptionApiResponse([{ id: '901', title: 'Current Scan' }]),
       beforeResponse() {
         assert.equal(fixedButton.disabled, true);
         assert.equal(bountyButton.disabled, true);
@@ -5516,24 +5544,34 @@ test('a triggered scan stays on the current page and locks Open last scan until 
     }
   ];
 
-  await api.startAdoptionScan(fixedButton);
+  try {
+    await api.startAdoptionScan(fixedButton);
 
-  assert.equal(openCalls, 0);
-  assert.equal(fixedButton.disabled, false);
-  assert.equal(fixedButton.textContent, 'Scan 1 adoption pages');
-  assert.equal(bountyButton.disabled, false);
-  assert.equal(openLastScanButton.disabled, false);
-  assert.deepEqual([...api.loadFilteredScan().rows], ['<tr>current scan</tr>']);
-  api.openLastFilteredScan();
-  assert.equal(openCalls, 1, 'the filtered page should open only after an explicit button action');
-
-  delete context.window;
-  documentNodes.delete('#ant-adoption-scan');
-  documentNodes.delete('#ant-adoption-scan-bounty');
-  documentNodes.delete('#ant-adoption-open-last-scan');
-  configValues.delete('scan_page_count');
-  configValues.delete('scan_delay_seconds');
-  configValues.set('minimum_bounty', 0);
+    assert.equal(openCalls, 0);
+    assert.equal(fixedButton.disabled, false);
+    assert.equal(fixedButton.textContent, 'Scan 1 adoption pages');
+    assert.equal(bountyButton.disabled, false);
+    assert.equal(openLastScanButton.disabled, false);
+    assert.deepEqual(
+      Array.from(api.loadFilteredScan().rowData, (entry) => entry.torrentId),
+      ['901']
+    );
+    assert.equal(api.stageFilteredScanEntries(api.loadFilteredScan()).length, 1);
+    api.openLastFilteredScan();
+    assert.equal(
+      openCalls,
+      1,
+      'the filtered page should open only after an explicit button action'
+    );
+  } finally {
+    delete context.window;
+    documentNodes.delete('#ant-adoption-scan');
+    documentNodes.delete('#ant-adoption-scan-bounty');
+    documentNodes.delete('#ant-adoption-open-last-scan');
+    configValues.delete('ant_api_key');
+    configValues.delete('scan_page_count');
+    configValues.set('minimum_bounty', 0);
+  }
 });
 
 test('the per-row processing button checks only the clicked torrent', async () => {
@@ -6189,28 +6227,31 @@ test('a saved scan filters by estimated Orbs/GiB only when the bonus is enabled'
   const savedScanKey = 'ant-adoption-filename-cross-seed:filtered-scan-v2';
   const previousScan = storage.get(savedScanKey);
   const previousPages = configValues.get('scan_page_count');
+  const previousNow = nowOverride;
+  const reference = Date.parse('2026-10-02T00:00:00.000Z');
+  const daysAgo = (days) => new Date(reference - days * 86400000).toISOString();
+  nowOverride = reference;
+  configValues.set('ant_api_key', 'test-ant-key');
   configValues.set('scan_page_count', 1);
   const batches = [
-    { id: '98801', age: '29 days ago' },
-    { id: '98802', age: '30 days ago', size: '2 GiB' },
-    { id: '98803', age: '11 months, 3 weeks ago', size: '20 GiB' },
-    { id: '98804', age: '1 year ago', zeroSeed: false },
-    { id: '98805', age: '', bounty: 20000 }
+    { id: '98801', listedAt: daysAgo(365), lastactivity: daysAgo(29) },
+    { id: '98802', listedAt: daysAgo(5), lastactivity: daysAgo(30), size: 2 * 1024 ** 3 },
+    { id: '98803', listedAt: daysAgo(1), lastactivity: daysAgo(350), size: 20 * 1024 ** 3 },
+    { id: '98804', listedAt: daysAgo(365), lastactivity: daysAgo(365), seeders: 1 },
+    { id: '98805', listedAt: daysAgo(365), bounty: 20000 }
   ];
-  parsedDocuments.set(
-    'scan-with-listing-times',
-    createScannedDocument(
-      batches.map((row) => ({ ...row, html: createSavedTorrentRowHtml(row.id) }))
-    )
-  );
-  requestResponses = [{ status: 200, responseText: 'scan-with-listing-times' }];
+  requestResponses = [{ status: 200, responseText: createAdoptionApiResponse(batches) }];
   try {
-    await api.scanAdoptionPages(null);
+    await runAdoptionScan(null);
     api.resetFilteredScanCache();
     const scan = api.loadFilteredScan();
     assert.deepEqual(
       Array.from(scan.rowData, (row) => row.estimatedRevivalBonus),
       [0, 62500, 250000, 0, null]
+    );
+    assert.ok(
+      scan.rows[0].includes(daysAgo(365)),
+      'Listing Time HTML still uses listedAt independently of lastactivity'
     );
     const entries = api.stageFilteredScanEntries(scan);
     const state = {
@@ -6252,6 +6293,8 @@ test('a saved scan filters by estimated Orbs/GiB only when the bonus is enabled'
       'the estimated rate qualifies at the combined minimum'
     );
   } finally {
+    nowOverride = previousNow;
+    configValues.delete('ant_api_key');
     if (previousScan === undefined) storage.delete(savedScanKey);
     else storage.set(savedScanKey, previousScan);
     if (previousPages === undefined) configValues.delete('scan_page_count');
@@ -6260,7 +6303,104 @@ test('a saved scan filters by estimated Orbs/GiB only when the bonus is enabled'
   }
 });
 
-test('ANT page reads use the page session for scans and torrent metadata', async () => {
+test('API scans parse valid lastactivity formats and treat null as unseen since July 2025, and leave missing or malformed activity unknown', async () => {
+  const savedScanKey = 'ant-adoption-filename-cross-seed:filtered-scan-v2';
+  const previousScan = storage.get(savedScanKey);
+  const previousPages = configValues.get('scan_page_count');
+  const previousNow = nowOverride;
+  const reference = Date.parse('2026-10-02T00:00:00.000Z');
+  const oldListedAt = '2025-01-01T00:00:00.000Z';
+  nowOverride = reference;
+  configValues.set('ant_api_key', 'test-ant-key');
+  configValues.set('scan_page_count', 1);
+  const invalidActivities = [
+    undefined,
+    '',
+    0,
+    '0',
+    '0000-00-00 00:00:00',
+    '1970-01-01T00:00:00Z',
+    '2026-02-29 00:00:00',
+    'NULL',
+    'Never',
+    '2025',
+    'not-a-date'
+  ];
+  const validBatches = [
+    { id: '98810', listedAt: oldListedAt, lastactivity: '2026-09-02T02:00:00+0200' }, // exact 30d UTC
+    { id: '98811', listedAt: oldListedAt, lastactivity: '2026-09-02 00:00:00' }, // bare MySQL UTC exact 30d
+    {
+      id: '98812',
+      listedAt: oldListedAt,
+      lastactivity: Math.floor(Date.parse('2026-04-05T00:00:00Z') / 1000)
+    }, // Unix seconds (180d)
+    {
+      id: '98813',
+      listedAt: oldListedAt,
+      lastactivity: String(Math.floor(Date.parse('2025-10-02T00:00:00Z') / 1000))
+    }, // Unix seconds string (365d)
+    { id: '98814', listedAt: oldListedAt, lastActivity: '2026-07-04T00:00:00Z' }, // camelCase (90d)
+    { id: '98815', listedAt: oldListedAt, lastactivity: '90 days ago' }, // relative string
+    { id: '98816', listedAt: oldListedAt, lastactivity: '2026-10-02T00:02:00Z' }, // minor future skew -> 0
+    { id: '98817', listedAt: oldListedAt, lastactivity: null, youSeed: true }, // seeded -> 0 even if missing
+    { id: '98830', listedAt: reference, lastactivity: null }, // unseen since July 2025 -> 365d minimum
+    { id: '98831', listedAt: reference, lastActivity: null } // camelCase null
+  ];
+  const batches = [
+    ...validBatches,
+    ...invalidActivities.map((lastactivity, index) => ({
+      id: String(98818 + index),
+      listedAt: oldListedAt,
+      lastactivity
+    }))
+  ];
+  requestResponses = [{ status: 200, responseText: createAdoptionApiResponse(batches) }];
+  try {
+    await runAdoptionScan(null);
+    api.resetFilteredScanCache();
+    const scan = api.loadFilteredScan();
+    assert.deepEqual(
+      Array.from(scan.rowData, (row) => row.estimatedRevivalBonus),
+      [
+        62500,
+        62500,
+        250000,
+        500000,
+        125000,
+        125000,
+        0,
+        0,
+        500000,
+        500000,
+        ...Array(invalidActivities.length).fill(null)
+      ]
+    );
+    assert.deepEqual(
+      Array.from(scan.rows.entries())
+        .filter(([, html]) =>
+          html.includes('No seed seen since tracker records began in July 2025')
+        )
+        .map(([index]) => index),
+      [8, 9],
+      'only unseeded rows with explicit null activity explain the unknown last-seen date'
+    );
+    // Re-running legacy metadata restoration with a table must keep null bonuses unknown rather than deriving from listedAt.
+    const entries = api.stageFilteredScanEntries(scan);
+    const mockTable = { querySelector: () => ({ children: [] }) };
+    assert.equal(api.restoreSavedScanMetadata(scan, entries, mockTable, reference), true);
+    assert.equal(scan.rowData[10].estimatedRevivalBonus, null);
+  } finally {
+    nowOverride = previousNow;
+    configValues.delete('ant_api_key');
+    if (previousScan === undefined) storage.delete(savedScanKey);
+    else storage.set(savedScanKey, previousScan);
+    if (previousPages === undefined) configValues.delete('scan_page_count');
+    else configValues.set('scan_page_count', previousPages);
+    api.resetFilteredScanCache();
+  }
+});
+
+test('ANT API scans use X-API-Key over page session fetch while torrent metadata reads fresh HTML', async () => {
   const previousRequest = context.GM_xmlhttpRequest;
   const previousHref = context.location.href;
   const requestStart = pageRequests.length;
@@ -6272,31 +6412,71 @@ test('ANT page reads use the page session for scans and torrent metadata', async
     );
   };
   context.location.href = 'https://anthelion.me/torrents.php?type=adoption';
+  configValues.set('ant_api_key', 'secret-ant-search-key');
   configValues.set('scan_page_count', 1);
-  configValues.set('scan_delay_seconds', 0);
   configValues.set('use_cache', false);
-  parsedDocuments.set(
-    'session-ant-scan',
-    createScannedDocument([{ id: '98411', html: '<tr>session scan</tr>' }])
-  );
-  parsedDocuments.set('session-ant-metadata', {
+  api.resetPageAntDownloadAuth();
+  const detailHtml =
+    'session-ant-metadata <a href="torrents.php?action=download&amp;id=98411&amp;authkey=auth123&amp;torrent_pass=pass456">DL</a>';
+  parsedDocuments.set(detailHtml, {
     querySelectorAll: () => [{ textContent: 'Session.mkv' }],
     querySelector: () => null
   });
   requestResponses = [
-    { status: 200, responseText: 'session-ant-scan' },
-    { status: 200, responseText: 'session-ant-metadata' }
+    {
+      status: 200,
+      responseText: createAdoptionApiResponse([
+        {
+          id: '98411',
+          groupId: '741',
+          link: 'https://anthelion.me/api.php?action=download&id=98411&api_key=secret-ant-search-key'
+        }
+      ])
+    },
+    {
+      status: 200,
+      responseText: detailHtml
+    }
   ];
   try {
-    await api.scanAdoptionPages(null);
-    assert.deepEqual([...api.loadFilteredScan().rows], ['<tr>session scan</tr>']);
+    await runAdoptionScan(null);
+    const scan = api.loadFilteredScan();
+    assert.deepEqual(
+      Array.from(scan.rowData, (entry) => entry.torrentId),
+      ['98411']
+    );
+    assert.equal(scan.rows[0].includes('secret-ant-search-key'), false);
+    assert.equal(scan.sourceUrl.includes('secret-ant-search-key'), false);
+
     const metadata = await api.getAntMetadata('98411', '741');
     assert.equal(metadata.filename, 'Session.mkv');
     assert.equal(backgroundRequests, 0);
     const requests = pageRequests.slice(requestStart);
     assert.equal(requests.length, 2);
-    assert.match(requests[0].url, /type=adoption/);
+
+    const apiUrl = new URL(requests[0].url);
+    assert.equal(apiUrl.origin + apiUrl.pathname, 'https://anthelion.me/api.php');
+    assert.equal(apiUrl.searchParams.get('action'), 'search');
+    assert.equal(apiUrl.searchParams.get('t'), 'adoption');
+    assert.equal(apiUrl.searchParams.get('o'), 'json');
+    assert.equal(apiUrl.searchParams.get('order'), 'bounty');
+    assert.equal(apiUrl.searchParams.get('way'), 'desc');
+    assert.equal(apiUrl.searchParams.get('limit'), '100');
+    assert.equal(apiUrl.searchParams.get('offset'), '0');
+    assert.equal(apiUrl.searchParams.has('api_key'), false);
+    assert.equal(apiUrl.searchParams.has('apikey'), false);
+    assert.equal(requests[0].headers['X-API-Key'], 'secret-ant-search-key');
     assert.match(requests[1].url, /id=741&torrentid=98411/);
+
+    const downloadRow = createRestorableRow('98411');
+    const resolvedDownloadUrl = api.getRowDownloadUrl(downloadRow);
+    assert.equal(
+      resolvedDownloadUrl,
+      'https://anthelion.me/torrents.php?action=download&id=98411&authkey=auth123&torrent_pass=pass456'
+    );
+    assert.equal(scan.rows[0].includes('auth123'), false);
+    assert.equal(scan.rows[0].includes('pass456'), false);
+
     for (const request of requests) {
       assert.equal(request.credentials, 'same-origin');
       assert.equal(request.mode, 'same-origin');
@@ -6304,29 +6484,54 @@ test('ANT page reads use the page session for scans and torrent metadata', async
       assert.ok(request.signal instanceof AbortSignal);
     }
   } finally {
+    api.resetPageAntDownloadAuth();
     context.GM_xmlhttpRequest = previousRequest;
     context.location.href = previousHref;
+    configValues.delete('ant_api_key');
     configValues.delete('scan_page_count');
-    configValues.delete('scan_delay_seconds');
     configValues.set('use_cache', true);
   }
 });
 
-test('ANT access errors explain how to retry and preserve the saved scan and metadata', async () => {
+test('ANT API and page errors stay key-safe, explain how to retry, and preserve saved data', async () => {
   const previous = createFilteredScan(['<tr>previous session scan</tr>']);
   api.saveFilteredScan(previous);
   configValues.set('scan_page_count', 1);
-  configValues.set('scan_delay_seconds', 0);
   api.cacheDelete('ant-metadata-v3:98412');
+  const secretKey = 'ant-very-secret-key';
   try {
+    configValues.delete('ant_api_key');
+    await assert.rejects(runAdoptionScan(null), /Set your ANT API key/);
+    assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+
+    configValues.set('ant_api_key', secretKey);
+    requestResponses = [
+      {
+        status: 403,
+        responseText: JSON.stringify({
+          status: 'failure',
+          error: `Unrecognized key ${secretKey}`
+        })
+      }
+    ];
+    await assert.rejects(runAdoptionScan(null), (error) => {
+      assert.match(error.message, /HTTP 403: Unrecognized key \[redacted\]/);
+      assert.match(error.message, /two-factor authentication/);
+      assert.equal(error.message.includes(secretKey), false);
+      return true;
+    });
+    assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+
+    assert.equal(
+      api.redactDebugUrl(`https://anthelion.me/api.php?action=download&id=1&api_key=${secretKey}`),
+      'https://anthelion.me/api.php?action=download&id=1&api_key=[redacted]'
+    );
+    assert.equal(
+      api.sanitizeDebugValue({ 'X-API-Key': secretKey, ant_api_key: secretKey })['X-API-Key'],
+      '[redacted]'
+    );
+
     for (const status of [401, 403]) {
-      requestResponses = [{ status, responseText: 'ANT access denied' }];
-      await assert.rejects(api.scanAdoptionPages(null), (error) => {
-        assert.match(error.message, new RegExp(`ANT page 1 returned HTTP ${status}`));
-        assert.match(error.message, /sign in or complete any security check/);
-        return true;
-      });
-      assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
       requestResponses = [{ status, responseText: 'ANT access denied' }];
       await assert.rejects(api.getAntMetadata('98412', '741'), (error) => {
         assert.match(error.message, new RegExp(`ANT torrent 98412 returned HTTP ${status}`));
@@ -6336,8 +6541,109 @@ test('ANT access errors explain how to retry and preserve the saved scan and met
       assert.equal(api.cacheGet('ant-metadata-v3:98412', null), null);
     }
   } finally {
+    configValues.delete('ant_api_key');
+    configValues.delete('scan_page_count');
+  }
+});
+
+test('ANT API requests keep the configured interval across pages and scans', async () => {
+  const { scan_delay_seconds: field } = context.GM_config.definition.fields;
+  assert.equal(
+    field.tooltip,
+    'Each key can make up to 5 requests every 10 seconds. Going over returns HTTP 429 "rate limit exceeded" with a Retry-After header, the number of seconds to wait before trying again.'
+  );
+  const previousNow = nowOverride;
+  nowOverride = Date.parse('2026-12-13T00:00:00.000Z');
+  configValues.set('ant_api_key', 'test-ant-key');
+  configValues.set('scan_page_count', 2);
+  const pageOne = Array.from({ length: 100 }, (_, index) => ({ id: String(index + 1) }));
+  const twoPages = () => [
+    { status: 200, responseText: createAdoptionApiResponse(pageOne, { total: 101 }) },
+    { status: 200, responseText: createAdoptionApiResponse([{ id: '101' }], { total: 101 }) }
+  ];
+  try {
+    for (const [seconds, expectedMs] of [
+      [undefined, 3000],
+      [0, 2000],
+      [5, 5000],
+      [90, 90000]
+    ]) {
+      if (seconds !== undefined) configValues.set('scan_delay_seconds', seconds);
+      api.resetAntApiPacing();
+      requestResponses = twoPages();
+      const scan = () => api.scanAdoptionPages(null);
+      assert.equal(await withInstantTimers(scan), expectedMs);
+      requestResponses = twoPages();
+      assert.equal(await withInstantTimers(scan), expectedMs * 2, 'a new scan also waits');
+    }
+  } finally {
+    nowOverride = previousNow;
+    api.resetAntApiPacing();
+    configValues.delete('ant_api_key');
     configValues.delete('scan_page_count');
     configValues.delete('scan_delay_seconds');
+  }
+});
+
+test('ANT API rate limits honor Retry-After with bounded retries and preserve the saved scan', async () => {
+  const previous = createFilteredScan(['<tr>previous rate-limited scan</tr>']);
+  const previousNow = nowOverride;
+  nowOverride = Date.parse('2026-12-13T00:00:00.000Z');
+  configValues.set('ant_api_key', 'test-ant-key');
+  configValues.set('scan_page_count', 1);
+  const limited = (retryAfter) => ({
+    status: 429,
+    headers: retryAfter === undefined ? {} : { 'Retry-After': retryAfter },
+    responseText: JSON.stringify({ status: 'failure', error: 'rate limit exceeded' })
+  });
+  const button = { textContent: '' };
+  const scan = () => api.scanAdoptionPages(button);
+  try {
+    for (const [retryAfter, expectedMs] of [
+      ['7', 7000],
+      ['1', 3000],
+      [undefined, 10000],
+      ['soon', 10000]
+    ]) {
+      api.resetAntApiPacing();
+      api.saveFilteredScan(previous);
+      requestResponses = [
+        limited(retryAfter),
+        {
+          status: 200,
+          responseText: createAdoptionApiResponse([{ id: '98420' }]),
+          beforeResponse() {
+            assert.equal(button.textContent, 'Scanning adoption page 1/1...');
+          }
+        }
+      ];
+      assert.equal(await withInstantTimers(scan), expectedMs);
+      assert.equal(api.loadFilteredScan().rowData[0].torrentId, '98420');
+    }
+
+    api.resetAntApiPacing();
+    api.saveFilteredScan(previous);
+    requestResponses = Array.from({ length: 4 }, () => limited('1'));
+    await assert.rejects(withInstantTimers(scan), /HTTP 429: rate limit exceeded/);
+    assert.equal(requestResponses.length, 0, 'stops after three retries');
+
+    api.resetAntApiPacing();
+    requestResponses = [limited('1'), limited('1'), limited('1'), limited('120')];
+    await assert.rejects(withInstantTimers(scan), /Try again in 120 seconds/);
+
+    api.resetAntApiPacing();
+    requestResponses = [limited('120')];
+    const requestStart = requestedUrls.length;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(withInstantTimers(scan), /Try again in 120 seconds/);
+    }
+    assert.equal(requestedUrls.length, requestStart + 1, 'never requests before Retry-After');
+    assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+  } finally {
+    nowOverride = previousNow;
+    api.resetAntApiPacing();
+    configValues.delete('ant_api_key');
+    configValues.delete('scan_page_count');
   }
 });
 
@@ -6346,8 +6652,8 @@ test('ANT page timeouts cover pending responses and bodies without replacing the
   const previousAbortSignal = context.unsafeWindow.AbortSignal;
   const previous = createFilteredScan(['<tr>previous timeout scan</tr>']);
   api.saveFilteredScan(previous);
+  configValues.set('ant_api_key', 'test-ant-key');
   configValues.set('scan_page_count', 1);
-  configValues.set('scan_delay_seconds', 0);
   try {
     for (const phase of ['response', 'body']) {
       const controller = new AbortController();
@@ -6373,7 +6679,7 @@ test('ANT page timeouts cover pending responses and bodies without replacing the
         };
         return phase === 'response' ? pending() : { ok: true, status: 200, text: pending };
       };
-      const scan = api.scanAdoptionPages(null);
+      const scan = runAdoptionScan(null);
       await waiting;
       controller.abort(timeoutError);
       await assert.rejects(scan, (error) => error === timeoutError);
@@ -6382,81 +6688,82 @@ test('ANT page timeouts cover pending responses and bodies without replacing the
   } finally {
     context.unsafeWindow.fetch = previousFetch;
     context.unsafeWindow.AbortSignal = previousAbortSignal;
+    configValues.delete('ant_api_key');
     configValues.delete('scan_page_count');
-    configValues.delete('scan_delay_seconds');
   }
 });
 
 test('a bounty-limited scan sorts descending and stops before the first lower bounty', async () => {
+  configValues.set('ant_api_key', 'test-ant-key');
   configValues.set('minimum_bounty', 500);
-  configValues.set('scan_delay_seconds', 0);
-  parsedDocuments.set(
-    'bounty-page-one',
-    createScannedDocument([
-      { id: '11', html: '<tr>one thousand</tr>', bounty: 1000 },
-      { id: '12', html: '<tr>seven hundred fifty</tr>', bounty: 750 }
-    ])
-  );
-  parsedDocuments.set(
-    'bounty-page-two',
-    createScannedDocument([
-      { id: '13', html: '<tr>five hundred</tr>', bounty: 500 },
-      { id: '14', html: '<tr>four hundred ninety nine</tr>', bounty: 499 }
-    ])
-  );
+  const pageOneItems = Array.from({ length: 100 }, (_, index) => ({
+    id: String(1001 + index),
+    bounty: 1000 - index
+  }));
+  const pageTwoItems = [
+    { id: '2001', bounty: 500 },
+    { id: '2002', bounty: 499 }
+  ];
   requestResponses = [
-    { status: 200, responseText: 'bounty-page-one' },
-    { status: 200, responseText: 'bounty-page-two' }
+    {
+      status: 200,
+      responseText: createAdoptionApiResponse(pageOneItems, { offset: 0, total: 102 })
+    },
+    {
+      status: 200,
+      responseText: createAdoptionApiResponse(pageTwoItems, { offset: 100, total: 102 })
+    }
   ];
   const requestStart = requestedOptions.length;
-  await api.scanAdoptionPages(null, true);
+  try {
+    await runAdoptionScan(null, true);
 
-  const scan = api.loadFilteredScan();
-  assert.equal(scan.version, 2);
-  assert.equal(scan.pageCount, 2);
-  assert.equal(scan.scanMode, 'minimum-bounty');
-  assert.equal(scan.minimumBounty, 500);
-  assert.deepEqual(
-    [...scan.rows],
-    ['<tr>one thousand</tr>', '<tr>seven hundred fifty</tr>', '<tr>five hundred</tr>']
-  );
-  assert.deepEqual(
-    Array.from(scan.rowData, (entry) => entry.torrentId),
-    ['11', '12', '13']
-  );
-  const scanRequests = requestedOptions.slice(requestStart);
-  assert.equal(scanRequests.length, 2);
-  for (const [index, options] of scanRequests.entries()) {
-    const url = new URL(options.url);
-    assert.equal(url.searchParams.get('order'), 'Bounty');
-    assert.equal(url.searchParams.get('way'), 'DESC');
-    assert.equal(url.searchParams.get('page'), String(index + 1));
+    const scan = api.loadFilteredScan();
+    assert.equal(scan.version, 2);
+    assert.equal(scan.pageCount, 2);
+    assert.equal(scan.scanMode, 'minimum-bounty');
+    assert.equal(scan.minimumBounty, 500);
+    assert.equal(scan.rows.length, 101);
+    assert.equal(scan.rowData[0].torrentId, '1001');
+    assert.equal(scan.rowData[100].torrentId, '2001');
+    const scanRequests = requestedOptions.slice(requestStart);
+    assert.equal(scanRequests.length, 2);
+    for (const [index, options] of scanRequests.entries()) {
+      const url = new URL(options.url);
+      assert.equal(url.searchParams.get('order'), 'bounty');
+      assert.equal(url.searchParams.get('way'), 'desc');
+      assert.equal(url.searchParams.get('limit'), '100');
+      assert.equal(url.searchParams.get('offset'), String(index * 100));
+    }
+  } finally {
+    configValues.delete('ant_api_key');
+    configValues.set('minimum_bounty', 0);
   }
-  configValues.set('minimum_bounty', 0);
-  configValues.delete('scan_delay_seconds');
 });
 
 test('a bounty-limited scan rejects unsorted results without replacing the saved scan', async () => {
+  configValues.set('ant_api_key', 'test-ant-key');
   configValues.set('minimum_bounty', 500);
-  configValues.set('scan_delay_seconds', 0);
   const previous = createFilteredScan(['<tr>previous bounty scan</tr>'], {
     scannedAt: '2026-09-16T00:00:00.000Z'
   });
   api.saveFilteredScan(previous);
-  parsedDocuments.set(
-    'unsorted-bounty-page',
-    createScannedDocument([
-      { id: '21', html: '<tr>seven hundred</tr>', bounty: 700 },
-      { id: '22', html: '<tr>eight hundred</tr>', bounty: 800 }
-    ])
-  );
-  requestResponses = [{ status: 200, responseText: 'unsorted-bounty-page' }];
-
-  await assert.rejects(api.scanAdoptionPages(null, true), /not sorted by bounty descending/);
-  assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
-
-  configValues.set('minimum_bounty', 0);
-  configValues.delete('scan_delay_seconds');
+  requestResponses = [
+    {
+      status: 200,
+      responseText: createAdoptionApiResponse([
+        { id: '21', bounty: 700 },
+        { id: '22', bounty: 800 }
+      ])
+    }
+  ];
+  try {
+    await assert.rejects(runAdoptionScan(null, true), /not sorted by bounty descending/);
+    assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+  } finally {
+    configValues.delete('ant_api_key');
+    configValues.set('minimum_bounty', 0);
+  }
 });
 
 test('a filtered scan verification failure restores the previous saved scan', () => {
@@ -6479,95 +6786,147 @@ test('a filtered scan verification failure restores the previous saved scan', ()
 });
 
 test('a failed scan preserves the previously saved complete snapshot', async () => {
+  configValues.set('ant_api_key', 'test-ant-key');
   configValues.set('scan_page_count', 2);
-  configValues.set('scan_delay_seconds', 0);
   const previous = createFilteredScan(['<tr>previous</tr>'], {
     scannedAt: '2026-09-14T00:00:00.000Z'
   });
   api.saveFilteredScan(previous);
-  parsedDocuments.set('page-one', createScannedDocument([{ id: '1', html: '<tr>one</tr>' }]));
+  const pageOne = Array.from({ length: 100 }, (_, index) => ({ id: String(index + 1) }));
   requestResponses = [
-    { status: 200, responseText: 'page-one' },
-    { status: 500, responseText: 'failure' }
+    { status: 200, responseText: createAdoptionApiResponse(pageOne, { offset: 0, total: 150 }) },
+    { status: 500, responseText: JSON.stringify({ status: 'failure', error: 'server error' }) }
   ];
-
-  await assert.rejects(api.scanAdoptionPages(null), /HTTP 500/);
-  assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+  try {
+    await assert.rejects(runAdoptionScan(null), /HTTP 500: server error/);
+    assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+  } finally {
+    configValues.delete('ant_api_key');
+    configValues.delete('scan_page_count');
+  }
 });
 
-test('a complete scan deduplicates and saves rows without opening the filtered ANT view', async () => {
-  configValues.set('scan_page_count', 2);
-  configValues.set('scan_delay_seconds', 0);
-  parsedDocuments.set(
-    'page-one',
-    createScannedDocument([
-      {
-        id: '1',
-        html: '<tr>one</tr>',
-        title: 'Example',
-        edition: ' [2020] - 1080p / WEB / H264 / MKV / Example-Team / Ongoing ',
-        badges: ['POLLINATION extra / badge detail', 'Double Seed bonus', 'Internal', 'Trumpable']
-      },
-      {
-        id: '2',
-        html: '<tr>two</tr>',
-        title: 'Another [2021] - 1080p / WEB / H264 / .mKv / Double Seed challenge'
-      }
-    ])
-  );
-  parsedDocuments.set(
-    'page-two',
-    createScannedDocument([
-      { id: '2', html: '<tr>two duplicate</tr>' },
-      {
-        id: '3',
-        html: '<tr>three</tr>',
-        edition:
-          'Example [2022] - 720p / BluRay / H264 / MKV/ Fallback-Internal / Qualifying for Pollination boost'
-      }
-    ])
-  );
-  requestResponses = [
-    { status: 200, responseText: 'page-one' },
-    { status: 200, responseText: 'page-two' }
+test('incomplete API pages and items preserve the previous scan', async () => {
+  configValues.set('ant_api_key', 'test-ant-key');
+  const previous = createFilteredScan(['<tr>previous</tr>']);
+  api.saveFilteredScan(previous);
+  const responses = [
+    { response: { offset: 0, total: 0 } },
+    { response: { offset: 0, total: 120 } },
+    { response: { offset: 0, total: 120 }, item: [createAdoptionApiItem({ id: '1' })] },
+    {
+      response: { offset: 0, total: 1 },
+      item: [{ link: 'https://anthelion.me/torrents.php?action=download&id=123' }]
+    }
   ];
+  try {
+    for (const response of responses) {
+      requestResponses = [{ status: 200, responseText: JSON.stringify(response) }];
+      await assert.rejects(runAdoptionScan(null), /item list|incomplete page|group ID/);
+      assert.equal(JSON.stringify(api.loadFilteredScan()), JSON.stringify(previous));
+    }
+  } finally {
+    configValues.delete('ant_api_key');
+  }
+});
+
+test('a complete API scan paginates by offset, stops at total or page cap, deduplicates, and preserves metadata', async () => {
+  configValues.set('ant_api_key', 'test-ant-key');
+  configValues.set('scan_page_count', 3);
+  const pageOne = [
+    {
+      id: '1',
+      title: 'Example',
+      year: 1995,
+      media: 'Blu-ray',
+      codec: 'H.264',
+      audioFormat: 'DTS-HD MA',
+      subbing: 'Softcoded',
+      container: 'mkv',
+      flags: ['Remux', 'Trumpable'],
+      tags: ['animation', 'family'],
+      releaseGroup: 'Example-Team',
+      youSeed: true,
+      seeders: 1
+    },
+    {
+      id: '2',
+      title: 'Another',
+      year: 2021,
+      container: '',
+      releaseGroup: ''
+    },
+    ...Array.from({ length: 98 }, (_, index) => ({
+      id: String(100 + index),
+      releaseGroup: ''
+    }))
+  ];
+  const pageTwo = [
+    { id: '2', title: 'Duplicate' },
+    {
+      id: '3',
+      title: 'Third',
+      year: 2022,
+      media: 'BluRay',
+      codec: 'H264',
+      container: 'M2TS',
+      releaseGroup: 'Fallback-Internal'
+    }
+  ];
+  requestResponses = [
+    { status: 200, responseText: createAdoptionApiResponse(pageOne, { offset: 0, total: 102 }) },
+    { status: 200, responseText: createAdoptionApiResponse(pageTwo, { offset: 100, total: 102 }) }
+  ];
+  const requestStart = requestedOptions.length;
   const restoreCatalog = isolateReleaseGroupCatalog();
   try {
-    await api.scanAdoptionPages(null);
+    await runAdoptionScan(null);
 
     const scan = api.loadFilteredScan();
-    assert.equal(scan.rows.length, 3);
-    assert.deepEqual([...scan.rows], ['<tr>one</tr>', '<tr>two</tr>', '<tr>three</tr>']);
-    assert.deepEqual(
-      Array.from(scan.rowData, (entry) => entry.torrentId),
-      ['1', '2', '3']
-    );
-    assert.deepEqual(
-      Array.from(scan.rowData, (entry) => entry.releaseGroup),
-      ['Example-Team', '', 'Fallback-Internal']
-    );
+    assert.equal(scan.pageCount, 2, 'stops once total is reached instead of fetching page 3');
+    assert.equal(scan.rows.length, 101);
+    assert.equal(scan.rowData[0].torrentId, '1');
+    assert.equal(scan.rowData[0].releaseGroup, 'Example-Team');
+    assert.equal(scan.rowData[0].seeding, true);
+    assert.equal(scan.rowData[0].zeroSeed, false);
+    assert.equal(scan.rowData[0].trumpable, true);
+    assert.match(scan.rowData[0].metadata, /\bBluRay\b/);
+    assert.match(scan.rowData[0].metadata, /\bH264\b/);
+    assert.match(scan.rowData[0].metadata, /\bDTSMA\b/);
+    assert.match(scan.rowData[0].metadata, /\bSubs\b/);
+    assert.match(scan.rowData[0].metadata, /\bMKV\b/);
+    assert.match(scan.rows[0], /\[1995\]/);
+    assert.match(scan.rows[0], /taglist=animation/);
+    assert.match(scan.rows[0], /tl_seeding/);
+    assert.match(scan.rows[0], /tl_trumpable/);
+    assert.equal(scan.rowData[1].releaseGroup, '');
+    assert.equal(scan.rowData[100].torrentId, '3');
+    assert.equal(scan.rowData[100].releaseGroup, 'Fallback-Internal');
+    assert.equal(api.stageFilteredScanEntries(scan).length, 101);
     assert.deepEqual(storedReleaseGroups(), ['Example-Team', 'Fallback-Internal']);
-    parsedDocuments.set(
-      'next-scan',
-      createScannedDocument([
-        {
-          id: '4',
-          html: '<tr>four</tr>',
-          title: 'Another [2022] - 1080p / WEB / H264 / MKV / NewTeam',
-          badges: ['Double Seed bonus']
-        },
-        {
-          id: '5',
-          html: '<tr>five</tr>',
-          title: 'Another [2022] - 1080p / WEB / H264 / MKV / example-team'
-        }
-      ])
-    );
+
+    const offsets = requestedOptions
+      .slice(requestStart)
+      .map((options) => new URL(options.url).searchParams.get('offset'));
+    assert.deepEqual(offsets, ['0', '100']);
+
     configValues.set('scan_page_count', 1);
-    requestResponses = [{ status: 200, responseText: 'next-scan' }];
-    await api.scanAdoptionPages(null);
+    requestResponses = [
+      {
+        status: 200,
+        responseText: createAdoptionApiResponse(
+          [
+            { id: '4', releaseGroup: 'NewTeam' },
+            { id: '5', releaseGroup: 'example-team' },
+            ...Array.from({ length: 98 }, (_, index) => ({ id: String(200 + index) }))
+          ],
+          { offset: 0, total: 500 }
+        )
+      }
+    ];
+    await runAdoptionScan(null);
     assert.deepEqual(
-      Array.from(api.loadFilteredScan().rowData, (entry) => entry.releaseGroup),
+      Array.from(api.loadFilteredScan().rowData.slice(0, 2), (entry) => entry.releaseGroup),
       ['NewTeam', 'example-team']
     );
     assert.deepEqual(storedReleaseGroups().sort(), [
@@ -6577,6 +6936,8 @@ test('a complete scan deduplicates and saves rows without opening the filtered A
     ]);
   } finally {
     restoreCatalog();
+    configValues.delete('ant_api_key');
+    configValues.delete('scan_page_count');
   }
 });
 
@@ -6892,6 +7253,7 @@ test('the combined rate filter lets verified rates at or above the minimum proce
     const cases = [
       { estimate: 125000, age: '30 days ago' },
       { estimate: 62500, age: '180 days ago' },
+      { estimate: '', age: '180 days ago' },
       { estimate: 125000, age: '30 days ago', minimum: 31750 },
       { estimate: 125000, age: '30 days ago', minimum: 31751, skip: true },
       { estimate: 62500, age: '30 days ago', seeders: '1', skip: true }

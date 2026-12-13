@@ -1,13 +1,13 @@
 # ANT Adoption Finder Plus
 
-This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.2.2`.
+This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.2.9`.
 
 The userscript scans ANT adoption listings, builds a saved multi-page view, filters and sorts the collected rows, and searches enabled trackers using the ANT filename and any tracker-specific metadata they require. It can also send matching torrents to qui, monitor their progress, mark rows as Grabbed or Ignored, and optionally complete the ANT adoption flow.
 
 ## Requirements
 
 - A userscript manager with the Greasemonkey/Tampermonkey `GM_*` APIs used by the script.
-- An ANT account and access to the adoption pages.
+- An ANT account with two-factor authentication enabled, access to the adoption pages, and an ANT API key with the **Search** use for adoption scans.
 - API credentials for any trackers you enable in Settings.
 - A reachable qui endpoint and token for qui search, add, monitoring, or automatic-adoption features.
 - Popups allowed for `anthelion.me` if you use **Open last scan** or automatic adoption pages.
@@ -26,7 +26,7 @@ Use this method when replacing `ant-adoption-finder.user.js` and you want to ret
 3. Do not delete or uninstall that installed script.
 4. Click inside the source editor, select all of the old source, and replace it with the complete contents of [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js).
 5. Save the same installed script entry, normally with `Ctrl+S` or the editor's Save command.
-6. Confirm that its metadata header now shows version `0.2.0`.
+6. Confirm that its metadata header now shows version `0.2.9`.
 7. Make sure only one enabled copy of **ANT - Adoption cross-seed finder** is installed.
 8. Refresh the ANT adoption page and open **Settings** to verify the retained values.
 
@@ -48,7 +48,7 @@ For an installation that does not need to inherit old userscript storage:
 2. Replace the generated template with the complete contents of [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js).
 3. Save and enable it.
 4. Open an ANT adoption page.
-5. Select **Settings**, enable the trackers you use, and enter their credentials.
+5. Select **Settings**, enter your **ANT API key** (with Search access), enable the trackers you use, and enter their credentials.
 6. Configure qui only if you want qui matching, torrent submission, monitoring, or automatic adoption.
 
 Do not keep the original and Plus versions enabled together.
@@ -78,11 +78,11 @@ The Settings button works on both the normal listing and the filtered page. On w
 
 ## Scan and open a filtered page
 
-1. Open `https://anthelion.me/torrents.php?type=adoption`.
+1. Open `https://anthelion.me/torrents.php?type=adoption` and ensure **ANT API key** is set in **Settings** (requires an ANT key with the **Search** use and two-factor authentication enabled on ANT).
 2. Select either **Scan _N_ adoption pages** or **Scan until bounty < _value_**. The second button uses the global **Minimum bounty** setting and is disabled while that setting is `0`.
 3. The scan stays on the current listing. Its button displays progress while both scan buttons and **Open last scan** are disabled.
-4. Scan requests explicitly sort ANT by total bounty, descending. A fixed scan fetches the configured number of pages. A bounty-limited scan continues until the first row below **Minimum bounty**, then excludes that row and every lower-bounty row from the saved result. Both modes have a hard limit of 30 pages.
-5. Duplicate torrent rows are removed and the completed scan is saved in userscript storage.
+4. Scan requests query ANT's adoption search API (`GET /api.php?action=search&t=adoption&o=json&order=bounty&way=desc&limit=100&offset=...`) using your key in the `X-API-Key` header (never in URLs or saved scans). Each page fetches up to `100` results with offset pagination (`0`, `100`, `200`, ...). A fixed scan fetches up to the configured number of pages and stops early once all matching results are returned. A bounty-limited scan continues until the first row below **Minimum bounty**, then excludes that row and every lower-bounty row from the saved result. Both modes have a hard limit of 30 pages (up to 3,000 results). Requests are spaced by **API request interval in seconds**, including between consecutive scans in the same tab, and the scan button counts down while waiting. ANT's adoption API list can be up to 10 minutes old; row processing still fetches each torrent's fresh ANT detail page for live adoption availability, pending-adoption limit, current seeders, tracker last activity, and verified file-list/folder metadata.
+5. Duplicate torrent rows are removed and the completed scan is saved in userscript storage (compatible with existing version 2 saved scans).
 6. After the full scan is saved, **Open last scan** is enabled. Select it when you want to open the filtered results page.
 
 The **Adoption filters** header reports the number of visible rows, total scanned rows, and visible rows with zero seeders. There is no separate scan-summary line. The separate progress bar reports row-processing progress.
@@ -157,7 +157,7 @@ Selections within a single dropdown are always alternatives. For example, select
 
 Filtered scans open sorted by **Bounty / GiB**, descending, unless you change the global defaults. On the saved filtered page, the **Torrent**, **Size**, **Bounty**, **Listing Time**, **Bounty / GiB**, and **Est. Orbs / GiB** headings sort the saved rows locally. Repeated clicks reverse the direction, and the sort controls and heading arrow stay in sync. Torrent uses natural name order. Listing Time sorts by the displayed age, such as `1 year, 3 weeks ago`, using the saved scan time as its reference. Listings without a readable age use the absolute date when available. Rows with missing sort values remain at the end. Normal ANT listing pages retain their native sorting links.
 
-**Est. Orbs / GiB** adds the revival bonus estimated from **Listing Time** to the adoption bounty, then divides by size. The estimate assumes a torrent shown with zero seeders has been unseeded for its listing age at scan time. If the listing age is unreadable, the column shows a dash and the filter uses the original bounty rate. Older saved scans can derive the estimate from their saved rows.
+**Est. Orbs / GiB** adds the revival bonus calculated at scan time from the ANT adoption API's `lastactivity` timestamp to the adoption bounty, then divides by size. Seeded rows use a `0` revival bonus. A zero-seed row with `lastactivity: null` has had no seed seen since ANT's tracker records began in July 2025. Its exact last-seen date is unknown, so the bonus uses the minimum inactivity that implies (counted from the end of July 2025), and hovering the row explains this. If `lastactivity` is missing or malformed on a zero-seed row, the script does not fall back to **Listing Time** — the column shows a dash (`—`) and the filter uses the original bounty/GiB rate. Normal unsaved adoption pages and older saved scans that lack a stored bonus still estimate it from **Listing Time**.
 
 Each row also has an Action selector:
 
@@ -273,10 +273,11 @@ Transient adoption-flow storage reads are retried on the same 10-second cadence 
 
 | Setting                                |        Default | Meaning                                                                                                                                          |
 | -------------------------------------- | -------------: | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Adoption pages to scan                 |           `10` | Number of pages fetched by the fixed scan, starting at page 1; maximum `30`.                                                                     |
-| Delay between scanned pages            |    `3` seconds | Pause between ANT page requests.                                                                                                                 |
+| ANT API key                            |          Empty | Anthelion API key with Search access (requires 2FA on ANT). Sent via the `X-API-Key` header for adoption scans and hidden when Settings opens.   |
+| Adoption pages to scan                 |           `10` | Maximum number of 100-result adoption API pages fetched by the fixed scan using offset pagination; maximum `30` (up to 3,000 results).           |
+| API request interval in seconds        |            `3` | Seconds between adoption API requests; minimum `2`. Each key can make up to 5 requests every 10 seconds.                                         |
 | Minimum bounty per GiB                 |       `200000` | Default bounty/GiB threshold.                                                                                                                    |
-| Include estimated revival bonus        |       Disabled | Uses the estimated combined Orbs/GiB rate for the minimum filter and verifies it during processing.                                              |
+| Include estimated revival bonus        |       Disabled | Uses the combined Orbs/GiB rate (from API `lastactivity` on scans) for the minimum filter and verifies live activity during processing.          |
 | Minimum bounty                         |            `0` | Default total-bounty threshold. Values above `0` also enable the bounty-limited scan button.                                                     |
 | Minimum combined Orbs                  |            `0` | Minimum bounty plus revival bonus during processing. Zero disables the minimum.                                                                  |
 | Maximum size in GiB                    |            `0` | Default maximum size; `0` means unlimited.                                                                                                       |
@@ -369,11 +370,15 @@ The main release group filter is saved as you change it. Use **Save page setting
 
 ## Troubleshooting
 
-### Adoption scanning or ANT metadata lookup returns HTTP 401/403
+### Adoption scanning or ANT metadata lookup returns HTTP 401/403/429
 
-Version `0.2.1` reads ANT adoption and torrent detail pages through the page's browser session, including its cookies, with a 30-second request timeout. This helps avoid differences between normal browsing and extension background requests, such as Brave/Tampermonkey requests missing login or security-check cookies.
+Adoption scans use ANT's JSON API (`/api.php?action=search&t=adoption&o=json`) through the page's same-origin browser session with a 30-second request timeout and your **ANT API key** in the `X-API-Key` header. Fresh torrent detail-page checks and metadata lookups still read ANT torrent pages through the browser session.
 
-If access is still refused, open ANT in the same browser, sign in or complete any security check, then retry. On Brave, temporarily disabling Shields for `anthelion.me` and reloading can help identify whether site protection settings are involved. A server-side block can still prevent access. Failed scans preserve the previous saved scan.
+- For **HTTP 401/403 on adoption scans**, verify that **ANT API key** is set in Settings, the key is valid and has the **Search** use enabled, and your ANT account has two-factor authentication enabled and is not locked.
+- For **HTTP 429 on adoption scans**, ANT's API allows each key 5 requests every 10 seconds. The script waits for the `Retry-After` time (10 seconds if the header is missing or unreadable) and retries up to three times. If ANT asks for more than 60 seconds, the scan stops and reports how long to wait. If limits persist, increase **API request interval in seconds** and check whether another tab or tool is using the same key.
+- For **HTTP 401/403 on ANT torrent detail pages**, open ANT in the same browser, sign in or complete any security check, then retry. On Brave, temporarily disabling Shields for `anthelion.me` and reloading can help identify whether site protection settings are involved.
+
+Failed scans preserve the previous saved scan, and the ANT scan API key is never written into saved scans, URLs, or debug logs.
 
 ### Only scan and settings controls appear on the normal adoption page
 
