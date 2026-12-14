@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PTP Screenshots
 // @author       Audionut
-// @version      2.4
+// @version      2.4.1
 // @description  Load and display screenshots from all torrents on a movie page with dimension checks for different groups and status indicators, with cache compression and error checking.
 // @grant        GM.setValue
 // @grant        GM.getValue
@@ -10,7 +10,7 @@
 // @icon         https://passthepopcorn.me/favicon.ico
 // @downloadURL  https://github.com/Audionut/add-trackers/raw/main/ptp-screenshots.js
 // @updateURL    https://github.com/Audionut/add-trackers/raw/main/ptp-screenshots.js
-// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.4.4/lz-string.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.5.0/lz-string.min.js
 // ==/UserScript==
 
 (function() {

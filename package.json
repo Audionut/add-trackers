@@ -10,7 +10,7 @@
     "format:check": "prettier \"**/*.{js,css,md,json}\" --check"
   },
   "devDependencies": {
-    "eslint": "^9.22.0",
+    "eslint": "^10.17.0",
     "eslint-formatter-compact": "^9.0.1",
     "prettier": "^3.5.3"
   },

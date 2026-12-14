@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OPS Album handler
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.0
+// @version      1.0.1
 // @description  Queue best matching OPS album FL torrents to local proxy after OPS/RED matching completes
 // @author       Audionut
 // @match        https://orpheus.network/artist.php?id=*
@@ -9,7 +9,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.4.4/lz-string.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.5.0/lz-string.min.js
 // @downloadURL  https://github.com/Audionut/add-trackers/raw/main/ops-album-handler.user.js
 // @updateURL    https://github.com/Audionut/add-trackers/raw/main/ops-album-handler.user.js
 // @icon         https://orpheus.network/favicon.ico

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT - IMDb Combined
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.1.0
+// @version      0.1.1
 // @description  Add IMDb-derived panels and shared IMDb cache/events to Anthelion group pages.
 // @author       Audionut
 // @match        https://anthelion.me/torrents.php?id=*
@@ -23,7 +23,7 @@
 // @connect      www.themoviedb.org
 // @connect      letterboxd.com
 // @connect      www.letterboxd.com
-// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.4.4/lz-string.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.5.0/lz-string.min.js
 // ==/UserScript==
 
 (function () {
@@ -1372,6 +1372,19 @@ html.${ANT_ENABLED_CLASS} .ant-imdb-settings-actions-group {
     await loadSettings();
     document.documentElement?.classList.add(ANT_ENABLED_CLASS);
     installStyles();
+    const linkbox = document.querySelector('.linkbox');
+    if (linkbox && !document.getElementById('ant-imdb-settings-link')) {
+      const link = document.createElement('a');
+      link.id = 'ant-imdb-settings-link';
+      link.href = '#';
+      link.className = 'brackets';
+      link.textContent = 'IMDb settings';
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        showSettingsPanel();
+      });
+      linkbox.append(' ', link);
+    }
     const imdbId = await findImdbIdWithRetry();
     if (!imdbId) return;
 

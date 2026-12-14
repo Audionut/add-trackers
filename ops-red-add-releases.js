@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OPS/RED - add releases
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.2.6
+// @version      1.2.7
 // @description  Add releases to/from RED/OPS
 // @author       Audionut
 // @match        https://orpheus.network/torrents.php?id=*
@@ -18,7 +18,7 @@
 // @grant        GM_deleteValue
 // @grant        GM_listValues
 // @require      https://cdn.jsdelivr.net/gh/sizzlemctwizzle/GM_config@43fd0fe4de1166f343883511e53546e87840aeaf/gm_config.js
-// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.4.4/lz-string.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/lz-string/1.5.0/lz-string.min.js
 // @downloadURL  https://github.com/Audionut/add-trackers/raw/main/ops-red-add-releases.js
 // @updateURL    https://github.com/Audionut/add-trackers/raw/main/ops-red-add-releases.js
 // @icon         https://orpheus.network/favicon.ico

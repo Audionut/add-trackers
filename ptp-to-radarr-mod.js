@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         PTP To Radarr Mod
-// @version      1.5.1
+// @version      1.5.2
 // @author       Mod by Prism16 - Main Script by DirtyCajunRice / CatSpinner
 // @namespace    DirtyCajunRice
 // @description  A Mod Of PTP to Radarr
@@ -9,7 +9,7 @@
 // @supportURL   https://passthepopcorn.me/forums.php?action=viewthread&threadid=35294
 // @match        https://passthepopcorn.me/*
 // @require      https://cdn.jsdelivr.net/gh/sizzlemctwizzle/GM_config@43fd0fe4de1166f343883511e53546e87840aeaf/gm_config.js
-// @require      https://code.jquery.com/jquery-3.5.1.min.js
+// @require      https://code.jquery.com/jquery-3.8.0.min.js
 // @copyright    2019, dirtycajunrice (https://openuserjs.org//users/dirtycajunrice)
 // @license      MIT
 // @grant        GM.xmlHttpRequest
