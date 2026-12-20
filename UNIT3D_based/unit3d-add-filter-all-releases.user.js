@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UNIT3D - Add releases from other trackers
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.1.7
+// @version      0.1.8
 // @description  Add releases from other trackers to UNIT3D similar torrent pages.
 // @author       passthepopcorn_cc (edited by Perilune + Audionut)
 // @match        https://aither.cc/torrents/similar/1*
@@ -2396,12 +2396,13 @@
           torrent_obj.snatch = Number.parseInt(d.querySelector('td:nth-child(6)').textContent);
           torrent_obj.seed = Number.parseInt(d.querySelector('td:nth-child(7)').textContent);
           torrent_obj.leech = Number.parseInt(d.querySelector('td:nth-child(8)').textContent);
-          torrent_obj.download_link = [...d.querySelectorAll('a')]
-            .find((a) => a.href.includes('download.php?id='))
-            .href.replace('passthepopcorn.me', 'cinemageddon.net');
-          torrent_obj.torrent_page = [...d.querySelectorAll('a')]
-            .find((a) => a.href.includes('/details.php?id='))
-            .href.replace('passthepopcorn.me', 'cinemageddon.net');
+          const cgLink = (path) =>
+            new URL(
+              [...d.querySelectorAll('a')].find((a) => a.href.includes(path)).getAttribute('href'),
+              'https://cinemageddon.net'
+            ).href;
+          torrent_obj.download_link = cgLink('download.php?id=');
+          torrent_obj.torrent_page = cgLink('/details.php?id=');
           torrent_obj.status = d.className.includes('torrenttable_usersnatched')
             ? 'seeding'
             : 'default';
