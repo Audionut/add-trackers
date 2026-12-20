@@ -5227,7 +5227,7 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
         return url.href;
       }
 
-      if (/(^|\.)img\.onlyimage\.org$/i.test(url.hostname)) {
+      if (url.hostname === 'iili.io' || /(^|\.)img\.onlyimage\.org$/i.test(url.hostname)) {
         url.pathname = url.pathname.replace(/\.md(\.(?:png|jpe?g|gif|webp|avif|bmp))$/i, '$1');
         return url.href;
       }

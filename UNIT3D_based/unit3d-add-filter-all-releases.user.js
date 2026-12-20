@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UNIT3D - Add releases from other trackers
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.1.6
+// @version      0.1.7
 // @description  Add releases from other trackers to UNIT3D similar torrent pages.
 // @author       passthepopcorn_cc (edited by Perilune + Audionut)
 // @match        https://aither.cc/torrents/similar/1*
@@ -245,10 +245,9 @@
       label: 'retroflix.club',
       type: 'checkbox',
       default: false,
-      tooltip: 'Enter RTF username and password below'
+      tooltip: 'Enter API key below'
     },
-    rtf_user: { label: 'retroflix.club username', type: 'text', default: '' },
-    rtf_pass: { label: 'retroflix.club password', type: 'text', default: '' },
+    rtf_api: { label: 'retroflix.club API key', type: 'text', default: '' },
     sp: { label: 'seedpool.org', type: 'checkbox', default: false, tooltip: 'Enter API key below' },
     sp_api: { label: 'seedpool.org API token', type: 'text', default: '' },
     tik: {
@@ -522,12 +521,6 @@
       type: 'text',
       default: '',
       tooltip: 'This is set automatically. Clear token to force auth login'
-    },
-    rtf_token: {
-      label: 'retroflix.club API token',
-      type: 'text',
-      default: '',
-      tooltip: 'This is set automatically. Clear token to force auth login'
     }
   };
 
@@ -618,7 +611,6 @@
     hdb: ['hdb_user', 'hdb_pass'],
     phd: ['phd_user', 'phd_pass', 'phd_pid', 'phd_token'],
     ptp: ['ptp_api_user', 'ptp_api_key'],
-    rtf: ['rtf_user', 'rtf_pass', 'rtf_token'],
     tvv: ['tvv_auth', 'tvv_torr', 'easysearch']
   };
   const DISPLAY_SETTING_KEYS = [
@@ -743,6 +735,8 @@
     reset.addEventListener('click', () => {
       if (!confirm('Reset UNIT3D Add Releases settings?')) return;
       Object.entries(DEFAULT_SETTINGS).forEach(([key, value]) => GM_config.set(key, value));
+      // Credentials stored by versions before 0.1.7.
+      ['rtf_user', 'rtf_pass', 'rtf_token'].forEach((key) => GM_config.set(key, ''));
       location.reload();
     });
 
@@ -1067,7 +1061,6 @@
       hdb: ['hdb_user', 'hdb_pass'],
       ptp: ['ptp_api_user', 'ptp_api_key'],
       tvv: ['tvv_auth', 'tvv_torr', 'easysearch'],
-      rtf: ['rtf_user', 'rtf_pass', 'rtf_token'],
       avistaz: ['avistaz_user', 'avistaz_pass', 'avistaz_pid', 'avistaz_token'],
       cinemaz: ['cinemaz_user', 'cinemaz_pass', 'cinemaz_pid', 'cinemaz_token'],
       phd: ['phd_user', 'phd_pass', 'phd_pid', 'phd_token'],
@@ -1334,8 +1327,6 @@
     const MTV_API_TOKEN = GM_config.get('mtv_api');
     const LST_API_TOKEN = GM_config.get('lst_api');
     const ANT_API_TOKEN = GM_config.get('ant_api');
-    const RTF_USER = GM_config.get('rtf_user');
-    const RTF_PASS = GM_config.get('rtf_pass');
     const AVISTAZ_USER = GM_config.get('avistaz_user');
     const AVISTAZ_PASS = GM_config.get('avistaz_pass');
     const AVISTAZ_PID = GM_config.get('avistaz_pid');
@@ -2826,21 +2817,6 @@
       }
     };
 
-    const rtf_login = async () => {
-      const login_url = 'https://retroflix.club/api/login';
-      const loginData = {
-        username: RTF_USER,
-        password: RTF_PASS
-      };
-      const result = await fetch_login(login_url, 'rtf', loginData);
-      if (result) {
-        console.log('RTF login successful:', result);
-      } else {
-        console.warn('RTF login failed.');
-      }
-      return result;
-    };
-
     const avistaz_login = async () => {
       const login_url = 'https://avistaz.to/api/v1/jackett/auth';
       const loginData = {
@@ -2898,7 +2874,6 @@
         }
       };
 
-      await updateTrackerLogin('rtf', rtf_login, {});
       await updateTrackerLogin('avistaz', avistaz_login, {});
       await updateTrackerLogin('cinemaz', cinemaz_login, {});
       await updateTrackerLogin('phd', phd_login, {});
@@ -2963,7 +2938,7 @@
         RTF: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          Authorization: GM_config.get('rtf_token')
+          Authorization: GM_config.get('rtf_api')
         },
         AvistaZ: {
           'Content-Type': 'application/json',
@@ -3106,20 +3081,11 @@
             console.warn(`${tracker} returned ${response.status}: ${errorMessage}`);
             displayAlert(`${tracker} returned ${response.status}: ${errorMessage}`);
             return null;
-          } else if (tracker === 'DC' && response.status === 401) {
-            displayAlert('DC API key rejected');
+          } else if ((tracker === 'DC' || tracker === 'RTF') && response.status === 401) {
+            displayAlert(`${tracker} API key rejected`);
             return null;
           } else if (response.status === 401) {
-            const jsonResponse = parseJsonResponse(response, tracker);
             console.log(`raw response from ${tracker}`, response.responseText);
-            if (
-              tracker === 'RTF' &&
-              jsonResponse &&
-              jsonResponse.error &&
-              jsonResponse.message === 'Invalid API token'
-            ) {
-              displayAlert('Something went wrong with RTF API token');
-            }
             return { status: 'REAUTH_NEEDED' };
           } else if (response.status === 404) {
             const jsonResponse = parseJsonResponse(response, tracker);
@@ -3131,9 +3097,8 @@
             }
             return jsonResponse;
           } else if (
-            (response.status === 412 &&
-              (tracker === 'AvistaZ' || tracker === 'CinemaZ' || tracker === 'PHD')) ||
-            (response.status === 500 && tracker === 'RTF')
+            response.status === 412 &&
+            (tracker === 'AvistaZ' || tracker === 'CinemaZ' || tracker === 'PHD')
           ) {
             console.log(`raw response from ${tracker}`, response.responseText);
             return { status: 'REAUTH_NEEDED' };
