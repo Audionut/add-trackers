@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UNIT3D - Add releases from other trackers
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.1.8
+// @version      0.1.9
 // @description  Add releases from other trackers to UNIT3D similar torrent pages.
 // @author       passthepopcorn_cc (edited by Perilune + Audionut)
 // @match        https://aither.cc/torrents/similar/1*
@@ -558,7 +558,8 @@
     'AAC',
     'DD'
   ];
-  const UNIT3D_METADATA_TOKENS = ['Atmos', 'Auro3D'];
+  const UNIT3D_METADATA_TOKENS = ['Atmos', 'Auro3D', 'UHD'];
+  const UNIT3D_RESOLUTION_PATTERN = /\b(?:(?:240|360|480|540|576|720|1080)[pi]|(?:2160|4320)p)\b/i;
   const TRACKER_SETTING_KEYS = [
     'aither',
     'ant',
@@ -2467,9 +2468,11 @@
               if (img.src.includes('720')) {
                 torrent_obj.info_text += ' / 720p';
                 torrent_obj.quality = 'HD';
+                torrent_obj.resolution = '720p';
               } else if (img.src.includes('1080')) {
                 torrent_obj.info_text += ' / 1080p';
                 torrent_obj.quality = 'HD';
+                torrent_obj.resolution = '1080p';
               } else if (img.src.includes('bluray')) {
                 torrent_obj.info_text = `Blu-ray / ${torrent_obj.info_text} 1080p`;
                 torrent_obj.quality = 'HD';
@@ -3998,18 +4001,16 @@
     }
 
     function getPtpReleaseType(torrent, releaseName) {
-      const source = `${torrent?.ReleaseType || ''} ${torrent?.RemasterTitle || ''} ${
-        torrent?.Source || ''
-      } ${torrent?.Container || ''} ${torrent?.Codec || ''} ${releaseName || ''}`;
-      if (/\b(?:bdmv|dvd[59]|full\s*disc|complete\s*(?:uhd\s*)?blu-?ray)\b/i.test(source)) {
-        return 'Full Disc';
-      }
-      if (/\bremux\b/i.test(source)) return 'Remux';
-      if (/\bweb[ ._-]?dl\b/i.test(source)) return 'WEB-DL';
-      if (/\bweb[ ._-]?rip\b/i.test(source)) return 'WEBRip';
-      if (/\bhdtv\b/i.test(source)) return 'HDTV';
-      if (/\b(?:x264|x265|h\.?264|h\.?265|hevc|avc)\b/i.test(source)) return 'Encode';
-      return '';
+      const { ReleaseType, RemasterTitle, Source, Container, Codec } = torrent;
+      const disc =
+        /^(?:BD(?:25|50|66|100)|DVD[59])$/i.test(String(Codec || '').trim()) ||
+        (/^(?:UHD[ -])?(?:Blu[ -]?ray|HD[ -]?DVD)$/i.test(Source) &&
+          /^(?:m2ts|iso)$/i.test(Container)) ||
+        (/^DVD$/i.test(Source) && /^(?:vob(?:[ /]ifo)?|ifo|iso)$/i.test(Container));
+      const infoText = [ReleaseType, RemasterTitle, Source, Container, Codec, disc ? 'Full Disc' : '']
+        .filter(Boolean)
+        .join(' ');
+      return inferExternalReleaseType({ type: ReleaseType, info_text: infoText }, releaseName);
     }
 
     function getPtpDiscount(torrent) {
@@ -4117,6 +4118,8 @@
                 const torrentObj = {
                   api_size: sizeBytes,
                   datasetRelease: releaseName,
+                  resolution: firstNonEmpty(torrent?.Resolution, torrent?.resolution),
+                  source: torrent?.Source,
                   size: sizeBytes > 0 ? Math.round(sizeBytes / 1024 / 1024) : 0,
                   info_text: releaseName,
                   tracker,
@@ -4174,6 +4177,18 @@
               const originalInfoText = d.name;
               let infoText = originalInfoText;
               let groupText = '';
+              const bhdType = String(d.type || '').trim();
+              const isDisc = /^(?:BD\s*(?:25|50)|UHD\s*(?:50|66|100)|DVD\s*[59])$/i.test(bhdType);
+              const isRemux = /^(?:BD|UHD|DVD)\s+Remux$/i.test(bhdType);
+              const isBluRay = (isDisc || isRemux) && /^(?:UHD|BD)/i.test(bhdType);
+              const bdinfo = firstNonEmpty(d.bdinfo, d.bd_info, d.bdInfo);
+              let resolution = isBluRay ? (/^UHD/i.test(bhdType) ? '2160p' : '1080p') : bhdType;
+              if (isDisc && isBluRay) {
+                resolution =
+                  UNIT3D_RESOLUTION_PATTERN.exec(originalInfoText.replaceAll('_', ' '))?.[0] ||
+                  getBdinfoResolution(bdinfo) ||
+                  resolution;
+              }
 
               // Custom processing logic for BHD
               if (!shouldExcludeEpisodeRelease(infoText)) {
@@ -4255,27 +4270,14 @@
                   infoText = 'Commentary ' + infoText;
                 }
 
-                const resolution = d.type;
-                if (resolution) {
-                  let resText = resolution;
-                  const originalResText = resText;
-
-                  resText = resText.replaceAll(/UHD\s?.{0,3}/g, '2160p');
-                  resText = resText.replaceAll(/BD\s?.{0,3}/g, '1080p');
-
-                  if (!infoText.includes(resText)) {
-                    infoText = `${resText} ${infoText}`;
-                  }
-
-                  if (!infoText.includes(originalResText)) {
-                    infoText = `${originalResText} ${infoText}`;
-                  }
-                  if (
-                    !infoText.toLowerCase().includes('remux') &&
-                    (originalResText.includes('UHD') || originalResText.includes('BD'))
-                  ) {
-                    infoText = 'm2ts ' + infoText;
-                  }
+                if (resolution && !infoText.includes(resolution)) {
+                  infoText = `${resolution} ${infoText}`;
+                }
+                if (bhdType && !infoText.includes(bhdType)) {
+                  infoText = `${bhdType} ${infoText}`;
+                }
+                if (isDisc && isBluRay) {
+                  infoText = 'm2ts ' + infoText;
                 }
               }
 
@@ -4316,6 +4318,7 @@
                     return match.replace(' ', '');
                   })
                   .replaceAll(' ', '.'),
+                resolution,
                 size: size,
                 info_text: infoText,
                 tracker: tracker,
@@ -4333,7 +4336,7 @@
                   d.release_description
                 ),
                 mediainfo: firstNonEmpty(d.mediainfo, d.media_info, d.mediaInfo),
-                bdinfo: firstNonEmpty(d.bdinfo, d.bd_info, d.bdInfo),
+                bdinfo,
                 discount: discounted,
                 internal: d.internal === 1,
                 status: 'default',
@@ -4342,7 +4345,7 @@
                 tmdb_rating: d.tmdb_rating,
                 imdb_rating: d.imdb_rating,
                 year: d.year,
-                type: d.type,
+                type: isDisc ? 'Full Disc' : isRemux ? 'Remux' : bhdType,
                 time: time,
                 files: bhdFiles,
                 filecount: bhdFilecount
@@ -4506,9 +4509,9 @@
                     infoText = infoText += ' Blu-ray';
                   }
                 }
-                const isRemux = d.type_medium === 5;
-                const isDisc = d.type_medium === 1;
-                const isCapture = d.type_medium === 4;
+                const type = { 1: 'Full Disc', 3: 'Encode', 4: 'HDTV', 5: 'Remux', 6: 'WEB-DL' }[
+                  d.type_medium ?? d.medium
+                ];
                 const isInternal = d.type_origin === 1;
                 const isDoco = d.type_category === 3;
                 const isTv = d.type_category === 2;
@@ -4517,7 +4520,14 @@
 
                   if (d.freeleech === 'yes') {
                     discountText = simplediscounts ? 'FL' : 'Freeleech';
-                  } else if (isInternal || isRemux || isDisc || isCapture || isTv || isDoco) {
+                  } else if (
+                    isInternal ||
+                    type === 'Remux' ||
+                    type === 'Full Disc' ||
+                    type === 'HDTV' ||
+                    isTv ||
+                    isDoco
+                  ) {
                     discountText = simplediscounts ? '50%' : '50% Freeleech';
                   }
 
@@ -4551,6 +4561,7 @@
                   exclusive: d.type_exclusive === 1,
                   status: status,
                   groupId: groupText,
+                  type,
                   time: time,
                   tags: webtags,
                   files: hdbFiles,
@@ -4991,10 +5002,26 @@
 
               let download = d.link;
               let cleanedLink = download.replaceAll('&amp;', '&');
+              const releaseType = normalizeExternalReleaseType(d.type);
+              const remux =
+                Array.isArray(d.flags) && d.flags.some((flag) => /^\s*remux\s*$/i.test(flag));
+              // ANT's numbered torrent suffix identifies disc containers when the field is omitted.
+              const container =
+                String(d.container || '').trim() ||
+                /\.(m2ts|vobifo)\.\d+\.torrent$/i.exec(d.fileName)?.[1] ||
+                '';
+              const discContainer = /^(?:m2ts|bdmv|vob\/?ifo|video_ts|iso)$/i.test(container);
 
               const torrentObj = {
                 api_size: api_size,
                 datasetRelease: infoText,
+                resolution: d.resolution,
+                type: remux
+                  ? 'Remux'
+                  : releaseType ||
+                    (discContainer
+                      ? inferExternalReleaseType({ info_text: 'Full Disc' }, infoText)
+                      : ''),
                 size: size,
                 info_text: infoText,
                 tracker: tracker,
@@ -5869,7 +5896,7 @@
             }
             const apiReleaseName = element.attributes.name
               ? String(element.attributes.name).replaceAll(/[()]/g, '').trim()
-              : originalInfoText;
+              : '';
 
             const parseDiscLabel = (text) => {
               // Regular expression to match "Disc Label" line
@@ -5883,17 +5910,10 @@
               return null;
             };
 
+            const discLabel =
+              tracker === 'TIK' && originalInfoText ? parseDiscLabel(originalInfoText) : '';
             if (tracker === 'TIK') {
-              if (originalInfoText) {
-                const parsedText = parseDiscLabel(originalInfoText);
-                if (parsedText) {
-                  originalInfoText = parsedText;
-                } else {
-                  originalInfoText = element.attributes.name
-                    ? element.attributes.name
-                    : originalInfoText;
-                }
-              }
+              originalInfoText = discLabel || element.attributes.name || originalInfoText;
             }
             let infoText = originalInfoText;
 
@@ -5904,7 +5924,7 @@
             const extension = container.extension;
             let filenaming;
             if (container.filename == null) {
-              filenaming = originalInfoText;
+              filenaming = tracker === 'TIK' ? tracker : originalInfoText;
             } else {
               filenaming = container.filename;
               const lastDotIndex = filenaming.lastIndexOf('.');
@@ -6054,7 +6074,10 @@
 
             const torrentObj = {
               api_size: Number.parseInt(element.attributes.size),
-              datasetRelease: apiReleaseName || filenaming,
+              datasetRelease: apiReleaseName || discLabel || filenaming,
+              resolution:
+                element.attributes.resolution || (tracker === 'TIK' ? element.attributes.type : ''),
+              type: normalizeExternalReleaseType(element.attributes.type),
               size: Number.parseInt(element.attributes.size / (1024 * 1024)),
               info_text: updatedInfoText,
               tracker: tracker,
@@ -6917,7 +6940,7 @@
           info_text: torrent.info_text || '',
           detail_path: detail,
           leechers: Number.parseInt(torrent.leech, 10) || 0,
-          quality: displayQuality(torrent),
+          quality: header.dataset.unit3dAddReleasesQuality,
           seeders: Number.parseInt(torrent.seed, 10) || 0,
           size: Number.parseInt(torrent.size, 10) || 0,
           snatchers: Number.parseInt(torrent.snatch, 10) || 0,
@@ -7375,12 +7398,11 @@
     }
 
     function getUnit3dRowDisplayQuality(row) {
-      const text = `${row.dataset.unit3dQuality || ''} ${getUnit3dRowInfoText(row)}`;
-      if (/\b(2160p|4320p|4k|uhd)\b/i.test(text)) return '2160p';
-      if (/\b1080p|1080i\b/i.test(text)) return '1080p';
-      if (/\b720p\b/i.test(text)) return '720p';
-      if (/\bhd\b/i.test(text) && !/\bsd\b/i.test(text)) return '1080p';
-      return 'SD';
+      const quality = row.dataset.unit3dQuality;
+      if (quality && quality !== 'hd') return unit3dQualityLabel(quality);
+      return unit3dQualityLabel(
+        classifyReleaseQuality(`${getUnit3dRowInfoText(row)} ${quality || ''}`)
+      );
     }
 
     function getUnit3dRowSizeBytes(row) {
@@ -7888,7 +7910,9 @@ ${tcsHighlightCss}
       row.className = `group_torrent group_torrent_header ${EXTERNAL_ROW_CLASS} ${id}`;
       row.id = `group_torrent_header_${id}`;
       row.dataset.unit3dTorrentId = id;
-      row.dataset.unit3dQuality = unit3dQuality;
+      // Older layout versions use the coarse quality ID for grouping.
+      row.dataset.unit3dQuality =
+        unit3dQuality === '720p' || unit3dQuality === '1080p' ? 'hd' : unit3dQuality;
       row.dataset.releasename = releaseDisplayName;
       row.dataset.releasegroup = torrent.groupId || '';
       row.dataset.sizeBytes = String(sizeBytes || 0);
@@ -7903,7 +7927,11 @@ ${tcsHighlightCss}
       row.dataset.unit3dTvSeasonSort = context.season;
       row.dataset.unit3dAddReleasesTracker = torrent.site || torrent.tracker || '';
       row.dataset.unit3dAddReleasesDiscount = torrent.discount || 'None';
-      row.dataset.unit3dAddReleasesQuality = displayQuality(torrent);
+      row.dataset.unit3dAddReleasesQuality = /soundtrack/i.test(
+        `${torrent.quality || ''} ${torrent.info_text || ''}`
+      )
+        ? 'Soundtrack'
+        : unit3dQualityLabel(unit3dQuality);
       row.hidden = context.scope !== 'movie';
 
       row.append(
@@ -7974,8 +8002,7 @@ ${tcsHighlightCss}
       });
     }
 
-    function buildExternalReleaseNameNodes(torrent, releaseName) {
-      const text = formatExternalReleaseDisplayText(torrent, releaseName);
+    function buildExternalReleaseNameNodes(torrent, text) {
       const ranges = getExternalReleaseTokenRanges(text, inferExternalReleaseType(torrent, text));
       if (ranges.length === 0) return [document.createTextNode(text)];
 
@@ -8006,31 +8033,38 @@ ${tcsHighlightCss}
           )
         : rawName;
       const normalizedBody = canonicalizeExternalReleaseText(body);
-      const resolutionMatch = /\b((?:480|576|720|1080|2160|4320)[pi]|4k|uhd)\b/i.exec(
-        normalizedBody
-      );
+      const releaseType = inferExternalReleaseType(torrent, normalizedBody);
+      const resolutionMatch = UNIT3D_RESOLUTION_PATTERN.exec(normalizedBody);
+      // info_text can contain a resolution inferred from disc type.
+      const resolution =
+        resolutionMatch?.[0] ||
+        (releaseType === 'Full Disc' ? getExternalMetadataResolution(torrent) : '');
 
       let text = normalizedBody;
       if (resolutionMatch) {
         const beforeResolution = normalizeExternalPreResolutionText(
           normalizedBody.slice(0, resolutionMatch.index)
         );
-        const resolution = resolutionMatch[1];
         const afterResolution = normalizeUnit3dReleaseWhitespace(
           normalizedBody.slice(resolutionMatch.index + resolution.length)
         );
         text = normalizeUnit3dReleaseWhitespace(
           [resolution, beforeResolution, afterResolution].filter(Boolean).join(' ')
         );
+      } else if (resolution) {
+        text = `${resolution} ${text}`;
       }
 
       text = text.replace(UNIT3D_HDR_TEXT_PATTERN, '$1 ').replace(/\s+/g, ' ').trim();
 
-      if (unit3dQualityId(torrent) === 'uhd') {
-        text = normalizeUnit3dReleaseWhitespace(text.replace(/\b(?:UHD|Ultra\s*HD)\b/gi, ' '));
+      const uhdPattern = /\b(?:UHD|4K|Ultra[.\s_-]*HD)\b/gi;
+      const uhdSource =
+        /^1080[pi]$/i.test(resolution) &&
+        `${normalizedBody} ${torrent.source || ''} ${torrent.info_text || ''}`.match(uhdPattern);
+      if (uhdSource || /^(?:2160|4320)p$/i.test(resolution)) {
+        text = normalizeUnit3dReleaseWhitespace(text.replace(uhdPattern, ' '));
       }
-
-      const releaseType = inferExternalReleaseType(torrent, text || normalizedBody);
+      if (uhdSource) text = text.replace(resolution, `${resolution} UHD`);
       if (releaseType) {
         text = removeExternalReleaseTypeTokens(text, releaseType);
         text = injectExternalReleaseTypeAfterResolution(text, releaseType);
@@ -8090,24 +8124,30 @@ ${tcsHighlightCss}
       const explicit = normalizeExternalReleaseType(torrent.type || torrent.category || '');
       if (explicit) return explicit;
 
-      const source = `${torrent.info_text || ''} ${torrent.quality || ''} ${text}`.toLowerCase();
-      if (/\b(?:bdmv|dvd[59]|full\s*disc|complete\s*(?:uhd\s*)?blu-?ray)\b/i.test(source)) {
-        return 'Full Disc';
-      }
+      const source = `${torrent.info_text || ''} ${torrent.quality || ''} ${text}`;
       if (/\bremux\b/i.test(source)) return 'Remux';
       if (/\bweb[ ._-]?dl\b/i.test(source)) return 'WEB-DL';
       if (/\bweb[ ._-]?rip\b/i.test(source)) return 'WEBRip';
       if (/\bhdtv\b/i.test(source)) return 'HDTV';
-      if (/\b(?:x264|x265|h\.?264|h\.?265|hevc|avc)\b/i.test(source)) return 'Encode';
+      if (/\bx[ ._-]?26[45]\b/i.test(source)) return 'Encode';
+      if (
+        /\b(?:bdmv|dvd[59]|full[ ._-]*disc|complete[ ._-]*(?:uhd[ ._-]*)?(?:blu[ ._-]*ray|dvd))\b/i.test(source) ||
+        (Array.isArray(torrent.files) &&
+          torrent.files.some((file) =>
+            /(?:^|[\\/])(?:BDMV[\\/](?:index|MovieObject)\.bdmv|VIDEO_TS[\\/]VIDEO_TS\.IFO)$/i.test(file?.name)
+          ))
+      ) {
+        return 'Full Disc';
+      }
+      if (/\b(?:h\.?264|h\.?265|hevc|avc)\b/i.test(source)) return 'Encode';
       return '';
     }
 
     function normalizeExternalReleaseType(type) {
-      const normalized = normalizeUnit3dReleaseWhitespace(type);
+      const normalized = normalizeUnit3dReleaseWhitespace(type).toLowerCase();
+      if (normalized === 'disc') return 'Full Disc';
       return (
-        UNIT3D_RELEASE_TYPES.find(
-          (releaseType) => releaseType.toLowerCase() === normalized.toLowerCase()
-        ) || ''
+        UNIT3D_RELEASE_TYPES.find((releaseType) => releaseType.toLowerCase() === normalized) || ''
       );
     }
 
@@ -8126,7 +8166,7 @@ ${tcsHighlightCss}
     }
 
     function injectExternalReleaseTypeAfterResolution(text, type) {
-      const match = /\b((?:480|576|720|1080|2160|4320)[pi]|4k|uhd)\b/i.exec(text);
+      const match = UNIT3D_RESOLUTION_PATTERN.exec(text);
       if (!match) return normalizeUnit3dReleaseWhitespace([type, text].filter(Boolean).join(' '));
 
       const before = text.slice(0, match.index + match[0].length);
@@ -8139,8 +8179,8 @@ ${tcsHighlightCss}
       if (direct) return direct.replace(/^-/, '');
 
       const name = String(releaseName || '').replace(/\.(?:torrent|mkv|mp4|avi|iso|ts)$/i, '');
-      const match = /-([A-Za-z0-9][A-Za-z0-9._]*)$/.exec(name);
-      return match ? match[1] : '';
+      const inferred = /-([A-Za-z0-9][A-Za-z0-9._]*)$/.exec(name)?.[1] || '';
+      return UNIT3D_RESOLUTION_PATTERN.test(inferred.replaceAll('_', ' ')) ? '' : inferred;
     }
 
     function getExternalReleaseTokenRanges(text, type) {
@@ -8516,20 +8556,70 @@ ${tcsHighlightCss}
     }
 
     function unit3dQualityId(torrent) {
-      const quality = String(torrent.quality || torrent.info_text || '').toLowerCase();
-      const text = `${quality} ${torrent.info_text || ''}`.toLowerCase();
-      if (/\b(2160p|4320p|4k|uhd|ultra\s*hd)\b/.test(text)) return 'uhd';
-      if (/\b(720p|1080p|1080i|hd|blu-?ray|bdrip|web-?dl|webrip)\b/.test(text)) return 'hd';
+      const releaseName = torrent.datasetRelease || torrent.title || '';
+      // Some providers prepend inferred resolutions to info_text. Read the original name first.
+      // The coarse SD field also represents releases with no recognized resolution.
+      const quality = torrent.quality === 'SD' ? '' : torrent.quality || '';
+      const resolution = getExternalMetadataResolution(torrent);
+      return classifyReleaseQuality(
+        `${releaseName} ${resolution} ${torrent.info_text || ''} ${quality}`
+      );
+    }
+
+    function getExternalMetadataResolution(torrent) {
+      const resolution = normalizeUnit3dReleaseWhitespace(torrent.resolution).toLowerCase();
+      if (resolution.match(UNIT3D_RESOLUTION_PATTERN)?.[0] === resolution) return resolution;
+
+      const editionResolution = getSingleExternalResolution(torrent.edition);
+      if (
+        editionResolution ||
+        !torrent.bdinfo ||
+        inferExternalReleaseType(torrent, torrent.datasetRelease) !== 'Full Disc'
+      ) {
+        return editionResolution;
+      }
+
+      return getBdinfoResolution(torrent.bdinfo);
+    }
+
+    function getBdinfoResolution(bdinfo) {
+      const report = stringifyExternalDetailText(bdinfo);
+      const playlists = report.match(/^[ \t]*Playlist:/gim);
+      const videos = report.match(/^[ \t]*Video:[^\r\n]*/gim);
+      // ponytail: Use a single-playlist quick summary. Other reports need explicit feature selection.
+      return playlists?.length === 1 && videos?.length === 1
+        ? getSingleExternalResolution(videos[0])
+        : '';
+    }
+
+    function getSingleExternalResolution(text) {
+      const resolutions = new Set(
+        String(text || '').toLowerCase().match(new RegExp(UNIT3D_RESOLUTION_PATTERN, 'g'))
+      );
+      return resolutions.size === 1 ? resolutions.values().next().value : '';
+    }
+
+    function classifyReleaseQuality(name) {
+      const text = String(name || '')
+        .replaceAll('_', ' ')
+        .toLowerCase();
+      const resolution = UNIT3D_RESOLUTION_PATTERN.exec(text)?.[0];
+      if (resolution) {
+        if (resolution.startsWith('720')) return '720p';
+        if (resolution.startsWith('1080')) return '1080p';
+        return resolution === '2160p' || resolution === '4320p' ? 'uhd' : 'sd';
+      }
+
+      if (/\bsd\b/.test(text)) return 'sd';
+      if (/\b(4k|uhd|ultra[.\s-]*hd)\b/.test(text)) return 'uhd';
+      if (/\b(hd|blu[.\s-]*ray|bdrip|web[.\s-]*(?:dl|rip))\b/.test(text)) return '1080p';
       return 'sd';
     }
 
-    function displayQuality(torrent) {
-      const text = `${torrent.quality || ''} ${torrent.info_text || ''}`;
-      if (/soundtrack/i.test(text)) return 'Soundtrack';
-      if (/\b2160p|4320p|4k|uhd\b/i.test(text)) return '2160p';
-      if (/\b1080p|1080i\b/i.test(text)) return '1080p';
-      if (/\b720p\b/i.test(text)) return '720p';
-      return 'SD';
+    function unit3dQualityLabel(quality) {
+      if (quality === 'uhd') return '2160p';
+      if (quality === 'sd') return 'SD';
+      return quality;
     }
 
     function getUnit3dExternalRowContext(torrent, releaseName) {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UNIT3D - Layout Change
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.2.7
+// @version      0.2.8
 // @description  Change UNIT3D similar torrents layout with additional details and sorting options.
 // @author       Audionut
 // @match        https://aither.cc/torrents/similar/1*
@@ -54,13 +54,13 @@
   const AITHER_TRACKER_ICON =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAACYElEQVQokT2RS2sUQRSFb9169MOZScc8TBQN0Wg2URBB3Sj+ZHe6VhQloAgu1GjMQxMhycx093RXdVfVvS5G3BzO4izOxye2nzwbLq8MlleK9atSaQAAgLacMpFAzEYjW1XT0999284uzl1dqeTSYHRlrVi/lheFSdLOWSYKfddMxgtX1vPFRZ1mKGVvW52mtiyVybLhyuqtra0+hEjUObuytLRzc3PStABwXs/IBJPnebGYF4tn+98VKpWNFs6qmmK8u3H94damkVIiaim7EGrrPh4ej38dp0Mo1q424wsVuq48PTktp6u3bi/kd3Z/HJwcHTWTsdR6YW19e+PG/Y3rddOc7f8wWc5EqmubP3tfB5eXtm5uPn/x8uDDbvReIAKAMubbYHht597Tx4/eVdWfb19cXSlvbfR+4/6Dz58+7b19TSH4zqGUiLKbzVxdt+UUmKU2s4tz7xwyEYWQDoZ7b15F70PfRe+7pumd7W3bNTNblj9339uq9NZSDDIbjRBRJcnF4UHoXOh7jhEA5gkARJFiTIfD6emJrUqpkwQAlEnGx0eh7ykEZgZmgQjMTDTvJs3q87N2MlFM5J2z5TQGP7crBDIAMwMAMIMQKGVbTr1zIIRMB0MhQCDG3kfvmQgAQMC/NQDFIJWS2ri6jsHLvCjm3DpNo/f/rwMzMzETCGGyvG+a3lkAkCbLmTkGj1JKpVFKZmYiZhaIKJVOUiayVUkhUIxKIEqtmYiJAFGnqeJkji6VQqWEELauhBDSmBiCEkJIpaPv575i8EobVCp6j0r1bUsUo/fALLQWQvwFLByUKNhkQJ4AAAAASUVORK5CYII=';
 
-  const QUALITY_SECTIONS = [
-    { id: 'sd', label: 'SD', rank: 0 },
-    { id: 'hd', label: 'HD', rank: 1 },
-    { id: 'uhd', label: 'UHD', rank: 2 }
-  ];
-
-  const QUALITY_SECTION_BY_ID = new Map(QUALITY_SECTIONS.map((section) => [section.id, section]));
+  const QUALITY_SECTION_LABELS = {
+    sd: 'SD',
+    hd: 'HD',
+    '720p': '720p',
+    '1080p': '1080p',
+    uhd: 'UHD'
+  };
 
   const LAYOUT_SETTINGS = {
     forceRedirectSingleTorrentLinks: {
@@ -83,6 +83,11 @@
       default: false,
       label: 'Add TVmaze to IDs',
       tooltip: 'Resolve TVmaze from IMDb and add its icon after TVDB.'
+    },
+    splitHdSections: {
+      default: true,
+      label: 'Separate 720p and 1080p sections',
+      tooltip: 'Turn this off to show both resolutions in a single HD section.'
     }
   };
 
@@ -99,6 +104,7 @@
   const TORRENT_TABLE_COLUMN_COUNT = SORT_COLUMNS.length + 2;
 
   const RELEASE_TYPES = ['Full Disc', 'Remux', 'Encode', 'WEB-DL', 'WEBRip', 'HDTV', 'Other'];
+  const RELEASE_RESOLUTION_PATTERN = /\b(?:(?:240|360|480|540|576|720|1080)[pi]|(?:2160|4320)p)\b/i;
 
   const HDR_TEXT_PATTERN =
     /(^|[^A-Za-z0-9+])(?:DV\s+HDR10\+|DV\s+HDR|HDR10\+\s+DV|HDR\s+DV|HDR10\+|HDR10|HDR|DV|HLG)(?=$|[^A-Za-z0-9+])/gi;
@@ -118,7 +124,7 @@
     'DD'
   ];
 
-  const METADATA_TOKENS = ['Atmos', 'Auro3D'];
+  const METADATA_TOKENS = ['Atmos', 'Auro3D', 'UHD'];
 
   const SELECTORS = {
     adapterRoot: '.unit3d-ptp-page',
@@ -1245,7 +1251,7 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
     const group = document.createElement('section');
     group.className = 'unit3d-layout-settings-group';
     const heading = document.createElement('h3');
-    heading.textContent = 'Navigation';
+    heading.textContent = 'Layout and navigation';
     group.appendChild(heading);
 
     Object.entries(LAYOUT_SETTINGS).forEach(([key, setting]) => {
@@ -2945,18 +2951,28 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
     return { character, name };
   }
 
-  function getSectionedTorrents(torrents) {
-    return QUALITY_SECTIONS.map((section) => ({
-      section,
-      torrents: torrents
-        .filter((torrent) => normalizeQualityId(torrent.quality) === section.id)
-        .sort((left, right) => compareTorrents(left, right, currentSort))
-    })).filter(({ torrents: sectionTorrents }) => sectionTorrents.length > 0);
+  function getSectionedReleases(releases, compare) {
+    const sectionIds = getLayoutSetting('splitHdSections')
+      ? ['sd', '720p', '1080p', 'uhd']
+      : ['sd', 'hd', 'uhd'];
+    return sectionIds
+      .map((id) => ({
+        section: { id, label: QUALITY_SECTION_LABELS[id] },
+        releases: releases
+          .filter((release) => {
+            const quality = normalizeQualityId(release.quality);
+            return id === 'hd' ? quality === '720p' || quality === '1080p' : quality === id;
+          })
+          .sort((left, right) => compare(left, right, currentSort))
+      }))
+      .filter(({ releases: sectionReleases }) => sectionReleases.length > 0);
   }
 
   function getGroupedTorrents(torrents) {
     const hasTvGroups = torrents.some((torrent) => torrent.tvScope !== 'movie');
-    if (!hasTvGroups) return [{ group: null, sections: getSectionedTorrents(torrents) }];
+    if (!hasTvGroups) {
+      return [{ group: null, sections: getSectionedReleases(torrents, compareTorrents) }];
+    }
 
     const groups = new Map();
     torrents.forEach((torrent, index) => {
@@ -2980,12 +2996,12 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
     const sortedGroups = [...groups.values()].sort(compareTorrentGroups);
     if (sortedGroups.length === 1) {
       const [group] = sortedGroups;
-      return [{ group: null, sections: getSectionedTorrents(group.torrents) }];
+      return [{ group: null, sections: getSectionedReleases(group.torrents, compareTorrents) }];
     }
 
     return sortedGroups.map((group) => ({
       group,
-      sections: getSectionedTorrents(group.torrents)
+      sections: getSectionedReleases(group.torrents, compareTorrents)
     }));
   }
 
@@ -3020,7 +3036,7 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
     getGroupedTorrents(torrents).forEach(({ group, sections }, groupIndex) => {
       const collapsed = Boolean(group && groupIndex > 0);
       if (group) tbody.appendChild(buildTvGroupRow(group, collapsed));
-      sections.forEach(({ section, torrents: sectionTorrents }) => {
+      sections.forEach(({ section, releases: sectionTorrents }) => {
         tbody.appendChild(
           buildQualitySectionRow(section, sectionTorrents.length, group?.key, collapsed)
         );
@@ -3485,27 +3501,23 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
       const collapsed = collapsedGroups.has(group.key);
       if (group.key !== 'movie') nextRows.push(buildTvGroupRow(group, collapsed));
 
-      QUALITY_SECTIONS.forEach((section) => {
-        const sectionPairs = group.pairs
-          .filter((pair) => pair.quality === section.id)
-          .sort((left, right) => compareRowPairs(left, right, currentSort));
-
-        if (sectionPairs.length === 0) return;
-
-        nextRows.push(buildQualitySectionRow(section, sectionPairs.length, group.key, collapsed));
-        sectionPairs.forEach((pair) => {
-          stripeIndex += 1;
-          pair.header.hidden = collapsed;
-          nextRows.push(applyTorrentRowStripe(pair.header, stripeIndex));
-          if (pair.detail) {
-            pair.detail.hidden =
-              collapsed ||
-              pair.header.querySelector('a.torrent-info-link')?.getAttribute('aria-expanded') !==
-                'true';
-            nextRows.push(applyTorrentRowStripe(pair.detail, stripeIndex));
-          }
-        });
-      });
+      getSectionedReleases(group.pairs, compareRowPairs).forEach(
+        ({ section, releases: sectionPairs }) => {
+          nextRows.push(buildQualitySectionRow(section, sectionPairs.length, group.key, collapsed));
+          sectionPairs.forEach((pair) => {
+            stripeIndex += 1;
+            pair.header.hidden = collapsed;
+            nextRows.push(applyTorrentRowStripe(pair.header, stripeIndex));
+            if (pair.detail) {
+              pair.detail.hidden =
+                collapsed ||
+                pair.header.querySelector('a.torrent-info-link')?.getAttribute('aria-expanded') !==
+                  'true';
+              nextRows.push(applyTorrentRowStripe(pair.detail, stripeIndex));
+            }
+          });
+        }
+      );
     });
 
     if (!options.force && hasSameChildOrder(tbody, nextRows)) return;
@@ -3533,7 +3545,10 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
 
     return [...tbody.querySelectorAll('tr.group_torrent.group_torrent_header')].map(
       (header, index) => {
-        const quality = normalizeQualityId(header.dataset.unit3dQuality);
+        const { unit3dQuality, unit3dAddReleasesQuality } = header.dataset;
+        const quality = normalizeQualityId(
+          unit3dQuality === 'hd' && unit3dAddReleasesQuality === '720p' ? '720p' : unit3dQuality
+        );
         header.dataset.unit3dQuality = quality;
 
         return {
@@ -6282,14 +6297,13 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
 
   function formatDisplayReleaseName(name) {
     const text = normalizeWhitespace(name);
-    const match = /^(.+?)\s+((?:480|576|720|1080|2160|4320)[pi]\b|4k\b|uhd\b)(.*)$/i.exec(text);
+    const match =
+      RELEASE_RESOLUTION_PATTERN.exec(text.replaceAll('_', ' ')) || /\b(?:4k|uhd)\b/i.exec(text);
     if (!match) return text;
 
-    const prefix = normalizeWhitespace(match[1]);
-    const resolution = match[2];
-    const suffix = normalizeWhitespace(match[3]);
-    if (!prefix) return text;
-
+    const resolution = match[0];
+    const prefix = text.slice(0, match.index).replace(/[\s._-]+$/, '');
+    const suffix = text.slice(match.index + resolution.length).replace(/^[\s._-]+/, '');
     return normalizeWhitespace([resolution, prefix, suffix].filter(Boolean).join(' '));
   }
 
@@ -6320,7 +6334,9 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
       .replace(HDR_TEXT_PATTERN, '$1 ')
       .replace(/\s+/g, ' ')
       .trim();
-    if (normalizeQualityId(quality) === 'uhd') {
+    if (/^1080[pi]\b/i.test(text)) {
+      text = text.replace(/(?<![A-Za-z0-9])(?:UHD|4K|Ultra[.\s_-]*HD)(?![A-Za-z0-9])/gi, 'UHD');
+    } else if (normalizeQualityId(quality) === 'uhd') {
       text = normalizeWhitespace(text.replace(/\b(?:UHD|Ultra\s*HD)\b/gi, ' '));
     }
     const releaseType = normalizeReleaseType(type);
@@ -6349,7 +6365,8 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
   }
 
   function injectReleaseTypeAfterResolution(text, type) {
-    const match = /\b((?:480|576|720|1080|2160|4320)[pi]|4k|uhd)\b/i.exec(text);
+    const match =
+      RELEASE_RESOLUTION_PATTERN.exec(text.replaceAll('_', ' ')) || /\b(?:4k|uhd)\b/i.exec(text);
     if (!match) return normalizeWhitespace([type, text].filter(Boolean).join(' '));
 
     const before = text.slice(0, match.index + match[0].length);
@@ -6475,21 +6492,26 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
   }
 
   function classifyReleaseQuality(name) {
-    const text = normalizeWhitespace(name).toLowerCase();
+    const text = String(name || '')
+      .replaceAll('_', ' ')
+      .toLowerCase();
+    const resolution = RELEASE_RESOLUTION_PATTERN.exec(text)?.[0];
+    if (resolution) {
+      if (resolution.startsWith('720')) return '720p';
+      if (resolution.startsWith('1080')) return '1080p';
+      return resolution === '2160p' || resolution === '4320p' ? 'uhd' : 'sd';
+    }
 
-    if (/\b(2160p|4320p)\b/.test(text)) return 'uhd';
-    if (/\b(720p|1080p|1080i)\b/.test(text)) return 'hd';
-    if (/\b(480p|480i|576p|576i)\b/.test(text)) return 'sd';
-    if (/\b(4k|uhd|ultra\s*hd)\b/.test(text)) return 'uhd';
-    if (/\b(hd|blu-?ray|bdrip|web-?dl|webrip)\b/.test(text)) return 'hd';
-    if (/\b(sd|dvd|dvdrip|ntsc|pal|xvid|divx)\b/.test(text)) return 'sd';
-
+    if (/\bsd\b/.test(text)) return 'sd';
+    if (/\b(4k|uhd|ultra[.\s-]*hd)\b/.test(text)) return 'uhd';
+    if (/\b(hd|blu[.\s-]*ray|bdrip|web[.\s-]*(?:dl|rip))\b/.test(text)) return '1080p';
     return 'sd';
   }
 
   function normalizeQualityId(value) {
     const id = String(value || '').toLowerCase();
-    return QUALITY_SECTION_BY_ID.has(id) ? id : 'sd';
+    if (id === 'hd') return '1080p';
+    return Object.hasOwn(QUALITY_SECTION_LABELS, id) ? id : 'sd';
   }
 
   function compareTorrents(left, right, sort) {
@@ -6505,11 +6527,17 @@ html.unit3d-ptp-adapter-enabled .unit3d-ptp-image-marker {
   }
 
   function compareRowPairs(left, right, sort) {
+    const direction = sort.direction === 'desc' ? -1 : 1;
+    if (sort.key === 'sizeBytes') {
+      const sizeOrder =
+        getRowSortValue(left.header, 'sizeBytes') - getRowSortValue(right.header, 'sizeBytes');
+      if (sizeOrder !== 0) return sizeOrder * direction;
+    }
+
     const crossSeedGroupTie = compareCrossSeedRowPairOrder(left.header, right.header);
     if (crossSeedGroupTie !== null) return crossSeedGroupTie;
 
     const column = SORT_COLUMN_BY_KEY.get(sort.key) || SORT_COLUMN_BY_KEY.get('sizeBytes');
-    const direction = sort.direction === 'desc' ? -1 : 1;
     const leftSortHeader = getCrossSeedSortHeader(left.header);
     const rightSortHeader = getCrossSeedSortHeader(right.header);
     const primary = compareValues(

@@ -156,7 +156,7 @@ test('accessible unlisted releases retain details and distinguish known moderati
     assert.equal(torrent.completed, 4);
     assert.equal(torrent.age, '1 hour ago');
     assert.equal(torrent.downloadUrl, 'https://aither.cc/torrents/download_check/123');
-    assert.equal(torrent.quality, 'hd');
+    assert.equal(torrent.quality, '1080p');
   }
   assert.equal(
     app.extractUnlistedTorrent(
