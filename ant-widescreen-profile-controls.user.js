@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT Widescreen Profile Controls
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.0.1
+// @version      1.0.2
 // @description  Customize Anthelion layouts with real page previews and reversible local previews.
 // @author       Audionut
 // @match        https://anthelion.me/*
@@ -26,7 +26,7 @@
     ['menu', 'Menu width', 1500, 900, 2600],
     ['search', 'Search field width', 180, 120, 420],
     ['image', 'BBCode image limit', 1450, 800, 2800],
-    ['poster', 'Gallery poster width', 184, 100, 420],
+    ['poster', 'Target poster width', 184, 100, 420],
     ['menu-font', 'Menu text', 20, 12, 32],
     ['title', 'Page title', 30, 16, 48],
     ['row', 'Torrent text', 15, 12, 24]
@@ -34,6 +34,11 @@
   let timer, dialog, status, keep;
   function supportedRoute() {
     const actions = new URLSearchParams(location.search).getAll('action');
+    const requestView =
+      location.pathname === '/requests.php' &&
+      actions.length === 1 &&
+      actions[0] === 'view' &&
+      /^[1-9]\d*$/.test(new URLSearchParams(location.search).get('id'));
     const forumView =
       location.pathname === '/forums.php' &&
       actions.length === 1 &&
@@ -42,7 +47,7 @@
       /^\/(?:index\.php|torrents\.php|bookmarks\.php|top10\.php|forums\.php|artist\.php|collages?\.php|requests\.php)?$/.test(
         location.pathname
       ) &&
-      (!actions.length || forumView) &&
+      (!actions.length || forumView || requestView) &&
       location.hash !== '#ant-wide-off'
     );
   }
@@ -150,7 +155,9 @@
     top: 'Top 10',
     artist: 'Artists',
     collections: 'Collections',
+    collage: 'Collage details',
     requests: 'Requests',
+    request: 'Request details',
     forums: 'Forums',
     thread: 'Forum threads'
   };
@@ -174,9 +181,9 @@
         return 'artist';
       case '/collage.php':
       case '/collages.php':
-        return 'collections';
+        return query.has('id') ? 'collage' : 'collections';
       case '/requests.php':
-        return 'requests';
+        return query.has('id') ? 'request' : 'requests';
       default:
         return 'home';
     }
@@ -240,7 +247,9 @@
     top: 'row thumb cell',
     artist: 'cover image row',
     collections: 'list filter cell',
+    collage: 'poster gallery-gap image',
     requests: 'list filter cell',
+    request: 'cover list cell image post',
     forums: 'list cell',
     thread: 'post image cell'
   };
@@ -337,7 +346,9 @@
   const details = {
     film: ['/torrents.php', 'id'],
     artist: ['/artist.php', 'id'],
-    thread: ['/forums.php', 'threadid']
+    collage: ['/collages.php', 'id'],
+    request: ['/requests.php', 'id', 'view'],
+    thread: ['/forums.php', 'threadid', 'viewthread']
   };
 
   // Build the copy in a detached document so parsing never starts scripts or loads assets.
@@ -411,8 +422,8 @@
             (selected === 'thread' ? ' Loading a thread may mark it as read.' : '');
           return;
         }
-        const [route, param] = details[selected];
-        path = route + '?' + (selected === 'thread' ? 'action=viewthread&' : '') + param + '=' + id;
+        const [route, param, action] = details[selected];
+        path = route + '?' + (action ? 'action=' + action + '&' : '') + param + '=' + id;
       }
       message.textContent = 'Loading ' + pages[selected] + '…';
       try {
@@ -462,7 +473,7 @@
       selected = type;
       $('#detail').hidden = !details[type];
       if (details[type]) {
-        const [route, param] = details[type];
+        const [route, param, action] = details[type];
         item.value = choices.get(type) || '';
         picker.replaceChildren(new Option('Linked items…', ''));
         const seen = new Set();
@@ -477,6 +488,8 @@
           if (
             url.origin !== location.origin ||
             url.pathname !== route ||
+            (action && url.searchParams.get('action') !== action) ||
+            (type === 'collage' && url.searchParams.has('action')) ||
             !/^[1-9]\d*$/.test(id) ||
             seen.has(id)
           )
@@ -1420,21 +1433,6 @@ a:focus-visible {
       left: auto;
     }
 
-    #content #ant-userscript-gallery-container {
-      grid-template-columns: repeat(auto-fill, minmax(var(--aw-poster), 1fr));
-      gap: var(--aw-gallery-gap);
-    }
-
-    #content :is(.ant-userscript-gallery-group, .ant-userscript-gallery-image) {
-      width: var(--aw-poster);
-      max-width: 100%;
-    }
-
-    #content .ant-userscript-gallery-image {
-      height: auto;
-      max-height: none;
-    }
-
     #content :is(.sidebar, .main_column) > .box,
     #content .torrent_table {
       box-sizing: border-box;
@@ -1556,6 +1554,111 @@ a:focus-visible {
       }
     }
   }
+}
+
+/* Equal tracks absorb all remaining space. Inline pixel dimensions on collage
+   tiles and covers must yield to the track, while visibility stays site-controlled. */
+#content
+  :is(.collage_images, #ant-userscript-gallery-container):not(
+    .hidden,
+    [hidden],
+    .ant-userscript-gallery-hidden
+  ) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--aw-poster, 150px)), 1fr));
+  gap: var(--aw-gallery-gap, 8px);
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  box-sizing: border-box;
+  list-style: none;
+}
+#content
+  :is(.collage_images > .collage_image, .collage_images > li, .ant-userscript-gallery-group) {
+  position: relative;
+  min-width: 0;
+  width: 100% !important;
+  height: auto !important;
+  margin-inline: 0 !important;
+  box-sizing: border-box;
+}
+#content .collage_images > :is(.collage_image, li) {
+  margin-block: 0 !important;
+  padding: 0;
+}
+#content :is(.collage_images > :is(.collage_image, li) > a, .ant-userscript-gallery-link) {
+  display: block;
+}
+#content :is(.collage_images > :is(.collage_image, li) > a > img, .ant-userscript-gallery-image) {
+  display: block;
+  width: 100% !important;
+  height: auto !important;
+  max-width: 100% !important;
+  max-height: none !important;
+  aspect-ratio: 2/3;
+  object-fit: cover;
+  box-sizing: border-box;
+}
+#content .collage_seen_wrapper {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+}
+#content .collage_seen_icon {
+  width: 24px;
+  height: auto;
+  cursor: pointer;
+}
+#content :is(.ant-userscript-gallery-title, .ant-userscript-gallery-details) {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+#content .thin:has(.box_request_desc, #request_comments) :is(.layout, #request_top_contrib) {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+#content .thin:has(.box_request_desc, #request_comments) .layout td {
+  padding: var(--aw-cell, 5px);
+  line-height: var(--aw-leading, 143%);
+  font-size: var(--aw-list, 15px);
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+#content .thin:has(.box_request_desc, #request_comments) td.label {
+  width: 28%;
+  font-weight: bold;
+}
+#content :is(.box_request_desc, .box_description) img {
+  max-width: min(100%, var(--aw-image, 1450px));
+  height: auto;
+}
+#content :is(#request_comments, .box_addcomment, .box_addtorrent) textarea {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  resize: vertical;
+}
+#content #request_comments :is(.body, .bbcode_editor) {
+  font-size: var(--aw-post, 15px);
+}
+#content
+  :is(.box_addtorrent, .box_addcomment, .box_request_desc, #request_comments)
+  :is(input, select) {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#content .sidebar #covers > img:only-child:not(.details_seen_icon) {
+  display: block;
+  margin-inline: auto;
+  height: auto;
+  max-width: 100%;
+}
+
+#content .thin:has(.collage_table) .search_form {
+  max-width: 100%;
+  overflow-x: auto;
 }
 `;
   GM_registerMenuCommand('Disable ANT widescreen', disable);
