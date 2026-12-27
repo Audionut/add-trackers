@@ -3,6 +3,389 @@
   --aw-external: 2;
 }
 
+/* Shared site layout. This layer remains usable without the widescreen rules. */
+:root {
+  --aw-base: 1;
+  color-scheme: dark;
+  background: #101216;
+  color: #e8ebef;
+  font:
+    15px/1.45 Tahoma,
+    Helvetica,
+    sans-serif;
+}
+body {
+  margin: 0;
+}
+#wrapper {
+  width: min(100%, 1340px);
+  margin-inline: auto;
+}
+#header,
+#content,
+#alerts,
+#footer {
+  box-sizing: border-box;
+  padding: 12px clamp(10px, 1.5vw, 24px);
+}
+#content {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+a {
+  color: #b9d6ec;
+  text-decoration: none;
+}
+a:hover,
+a:focus-visible {
+  color: white;
+  text-decoration: underline;
+}
+:focus-visible {
+  outline: 2px solid #89dffd;
+  outline-offset: 2px;
+}
+:where(input, select, textarea, button) {
+  max-width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+}
+:where(input:not([type='radio'], [type='checkbox'], [type='image']), select, textarea, button) {
+  padding: 6px 9px;
+  background: #191c22;
+  color: #eef1f4;
+  border: 1px solid #49515c;
+  border-radius: 4px;
+}
+:where(input[type='submit'], input[type='button'], button) {
+  cursor: pointer;
+}
+#header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  position: relative;
+  z-index: 5;
+}
+#header #logo {
+  order: 0;
+  margin: 0;
+  flex: 0 1 auto;
+}
+#header #logo a {
+  display: block;
+  font:
+    bold 21px Tahoma,
+    sans-serif;
+  letter-spacing: 0.08em;
+  color: #eee;
+}
+#header #logo a:empty::before {
+  content: 'ANTHELION';
+}
+#header #userinfo {
+  order: 1;
+  flex: 1 1 680px;
+  position: static;
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+}
+#header #userinfo > ul,
+#header #menu > ul {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  height: auto;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+#header #userinfo > ul {
+  justify-content: flex-end;
+  gap: 2px 14px;
+  line-height: 1.65;
+}
+#header #userinfo > ul > li {
+  margin: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+#userinfo_minor > li {
+  position: relative;
+}
+#userinfo_minor > li > ul {
+  display: none;
+  position: absolute;
+  right: 0;
+  background: #252930;
+  padding: 12px;
+  z-index: 10;
+}
+#userinfo_minor > li:is(:hover, :focus-within) > ul {
+  display: block;
+}
+#header #menu {
+  order: 2;
+  flex: 1 0 100%;
+  min-width: 0;
+  margin-inline: auto;
+}
+#header #menu > ul {
+  justify-content: center;
+  gap: 4px 10px;
+}
+#header #menu > ul > li {
+  position: relative;
+  list-style: none;
+}
+#header #menu > ul > li > a {
+  display: block;
+  padding: 4px var(--aw-nav-pad, 10px);
+  cursor: pointer;
+}
+#header #menu .active > a {
+  background: #303640;
+}
+#header #menu .nav_dropdown > div {
+  visibility: hidden;
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: auto;
+  margin: 0;
+  z-index: 10;
+  width: max-content;
+  max-width: 85vw;
+  max-height: 60vh;
+  overflow: auto;
+  background: #252930;
+  border: 1px solid #49515c;
+  border-radius: 5px;
+  box-shadow: 0 6px 18px #0008;
+}
+#header #menu .nav_dropdown:is(:hover, :focus-within) > div {
+  visibility: visible;
+}
+#header #menu .nav_dropdown > div > a {
+  display: block;
+  padding: 7px 14px;
+}
+#header #menu .nav_dropdown > div > a:hover {
+  background: #383e48;
+}
+#header #searchbars {
+  order: 3;
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+#header #searchbars > form {
+  flex: 0 1 var(--aw-search, 175px);
+  margin: 0;
+  min-width: 0;
+}
+#header #searchbars input:not([type='hidden']) {
+  width: 100%;
+  box-sizing: border-box;
+}
+#alerts,
+#footer,
+.linkbox,
+.header,
+#content > .thin > h2 {
+  text-align: center;
+}
+#alerts:empty {
+  padding: 0;
+}
+.linkbox {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 10px;
+  margin: 10px 0;
+}
+#content .box {
+  background: #22262d;
+  border: 1px solid #404650;
+  margin-bottom: 10px;
+  box-sizing: border-box;
+}
+#content :is(.head, .colhead, .colhead_dark) {
+  background: #191c22;
+  font-weight: bold;
+}
+#content :is(.head, .pad) {
+  padding: 8px 10px;
+}
+#content table {
+  border-collapse: collapse;
+  max-width: 100%;
+}
+#content :is(td, th) {
+  padding: 5px 7px;
+  text-align: left;
+}
+#content :is(.torrent_table, .forum_post, .forum_index, .collage_table, .request_table, .layout) {
+  width: 100%;
+}
+#content :is(.torrent_table, .forum_post, .forum_index, .collage_table, .request_table) td {
+  border-bottom: 1px solid #41454c;
+}
+#content .torrent_table tr.group_torrent {
+  background: #292d34;
+}
+#content .torrent_table tr:hover > td {
+  background-color: #ffffff09;
+}
+#content :is(.sidebar, .main_column, .header) img {
+  max-width: 100%;
+}
+#covers [id^='cover_div_'] {
+  position: relative;
+}
+#covers .details_seen_wrapper {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+}
+#covers img:not(.details_seen_icon) {
+  display: block;
+  margin-inline: auto;
+}
+#content .sidebar ul {
+  padding-inline-start: 20px;
+}
+#content :is(.bbcode_bar, .bbcode_barS) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  list-style: none;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 0;
+  white-space: normal;
+}
+#content .nobullet {
+  list-style: none;
+}
+#content :is(.sidebar, .main_column) {
+  min-width: 0;
+}
+#footer {
+  clear: both;
+}
+
+/* The section list and submit control must stay in normal flow, even with the site's fixed class. */
+#userform {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+  max-width: 100%;
+}
+#userform > :is(.settings_sidebar, .sidebar, #settings_sections) {
+  flex: 1 1 230px;
+  order: 0;
+  float: none;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#userform > .main_column {
+  flex: 999 1 600px;
+  order: 1;
+  float: none;
+  width: auto;
+  min-width: 0;
+  margin: 0;
+  max-width: 100%;
+}
+#userform .settings_sidebar {
+  min-height: 0;
+}
+#settings_sections,
+#settings_sections.fixed {
+  position: static !important;
+  float: none;
+  width: 100% !important;
+  height: auto !important;
+  box-sizing: border-box;
+  padding: 10px;
+  background: #22262d;
+  border: 1px solid #404650;
+  border-radius: 6px;
+}
+#settings_sections ul {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+#settings_sections li {
+  margin: 5px 0;
+}
+#settings_sections h2 {
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 0;
+  text-align: left;
+}
+#settings_sections a {
+  display: block;
+  padding: 4px 6px;
+}
+#settings_sections a:hover {
+  background: #343b45;
+}
+#settings_sections :is(#settings_search, #submit) {
+  width: 100%;
+  margin-top: 6px;
+}
+#userform #submit {
+  background: #256477;
+  color: white;
+  padding: 9px 12px;
+  font-weight: bold;
+}
+#userform table {
+  width: 100%;
+  table-layout: fixed;
+}
+#userform td {
+  padding: 9px;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+#userform td.label {
+  width: 32%;
+  font-weight: bold;
+}
+#userform tr + tr {
+  border-top: 1px solid #393e47;
+}
+#userform :is(input, select, textarea, img) {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#userform #styleurl {
+  width: 100%;
+}
+#userform td ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+#userform td li {
+  margin-block: 4px;
+}
+
 @media screen and (min-width: 1200px) {
   :where(html) {
     --aw-layout: 2000px;
