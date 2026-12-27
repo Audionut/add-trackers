@@ -1,0 +1,445 @@
+/* ANT Widescreen. The userscript supplies optional per-page overrides. */
+:root {
+  --aw-external: 2;
+}
+
+@media screen and (min-width: 1200px) {
+  :where(html) {
+    --aw-layout: 2000px;
+    --aw-sidebar: 450px;
+    --aw-gap: 5px;
+    --aw-menu: 1500px;
+    --aw-search: 180px;
+    --aw-image: 1450px;
+    --aw-poster: 184px;
+    --aw-menu-font: 20px;
+    --aw-title: 30px;
+    --aw-row: 15px;
+    --aw-font: 15px;
+    --aw-background: #000000;
+    --aw-panel: #333333;
+    --aw-text: #ffffff;
+    --aw-link: #c5c5c5;
+    --aw-hover: #ffffff;
+    --aw-edge: #555555;
+    --aw-heading: #171717;
+    --aw-heading-end: #000000;
+    --aw-control: #212121;
+    --aw-control-text: #dddddd;
+    --aw-nav-color: #f2f2f2;
+    --aw-pad-x: 19px;
+    --aw-pad-y: 15px;
+    --aw-nav-gap: 10px;
+    --aw-nav-pad: 10px;
+    --aw-radius: 5px;
+    --aw-panel-pad: 10px;
+    --aw-panel-gap: 15px;
+    --aw-heading-pad: 4px;
+    --aw-cell: 5px;
+    --aw-field-pad: 5px;
+    --aw-border: 1px;
+    --aw-search-font: 14px;
+    --aw-info-font: 13px;
+    --aw-side-limit: 34%;
+    --aw-leading: 143%;
+    --aw-gallery-gap: 10px;
+    --aw-cover: 100%;
+    --aw-shout: 300px;
+    --aw-post: 15px;
+    --aw-filter: 8px;
+    --aw-list: 15px;
+    --aw-news: 15px;
+    --aw-thumb: 100px;
+  }
+
+  html:not([data-ant-wide-off]):not(:has(input[type='password'], #site_extstyle_tr)):is(
+      [data-ant-wide],
+      :where(
+        :has(
+          > body:is(
+              #index,
+              #torrents,
+              #bookmarks,
+              #top10,
+              #artist,
+              #collage,
+              #collages,
+              #requests,
+              #forums
+            )
+        )
+      )
+    ) {
+    --aw-side: min(var(--aw-sidebar), var(--aw-side-limit));
+    --aw-gradient: linear-gradient(var(--aw-heading), var(--aw-heading-end));
+
+    body,
+    #wrapper,
+    #header,
+    #content,
+    #content div.thin,
+    #content .torrents_details,
+    #alerts,
+    #footer {
+      box-sizing: border-box;
+      width: 100% !important;
+      min-width: 0 !important;
+      max-width: var(--aw-layout) !important;
+      margin-inline: auto !important;
+    }
+
+    body {
+      margin-block: 0;
+    }
+    #userinfo > ul,
+    #menu > ul {
+      list-style: none;
+    }
+    #userinfo > ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--aw-nav-gap);
+      justify-content: flex-end;
+      padding: 0;
+    }
+    #menu > ul > li {
+      position: relative;
+    }
+    #menu > ul > li > a {
+      display: block;
+    }
+    #menu > ul > .nav_dropdown > div {
+      position: absolute;
+      z-index: 1000;
+      background: var(--aw-panel);
+      visibility: hidden;
+    }
+    #menu > ul > .nav_dropdown:is(:hover, :focus-within) > div {
+      visibility: visible;
+    }
+    #menu > ul > .nav_dropdown:is(:hover, :focus-within) > div > a {
+      display: block;
+      padding: var(--aw-field-pad) var(--aw-nav-pad);
+    }
+    #content table {
+      border-collapse: collapse;
+    }
+    #content :is(.forum_index, .collage_table, .request_table, .torrent_table, .forum_post) {
+      width: 100%;
+    }
+    #content :is(.sidebar, .main_column) img {
+      max-width: 100%;
+    }
+
+    #content {
+      padding: var(--aw-pad-y) var(--aw-pad-x);
+      overflow-wrap: anywhere;
+      overflow-x: auto;
+    }
+
+    #menu {
+      width: 100% !important;
+      max-width: var(--aw-menu) !important;
+      margin-inline: auto;
+    }
+
+    #menu > ul,
+    #searchbars {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: 5px var(--aw-nav-gap);
+      height: auto;
+      padding-inline: 0;
+    }
+
+    #menu,
+    #searchbars {
+      height: auto !important;
+    }
+
+    #menu > ul > li {
+      flex: 0 1 auto;
+      min-width: max-content;
+    }
+
+    #menu > ul > .nav_dropdown > div {
+      top: 100%;
+      margin-top: 0;
+      min-width: 100%;
+      width: max-content;
+    }
+
+    #menu > ul > .nav_dropdown:last-child > div {
+      left: auto;
+      right: 0;
+    }
+
+    #searchbars > .search_form {
+      flex: 0 1 var(--aw-search);
+      margin: 0;
+    }
+
+    #menu > ul > li > a {
+      height: auto;
+      overflow: visible;
+      font-size: var(--aw-menu-font);
+      line-height: 1.5;
+      padding-inline: var(--aw-nav-pad);
+    }
+
+    #searchbars input:is([type='text'], [type='search']) {
+      box-sizing: border-box;
+      width: var(--aw-search);
+    }
+
+    #content :is(.thin > h2, .header > h2) {
+      text-align: center;
+      font-size: var(--aw-title);
+    }
+
+    /* Size the tracks once. The site's grid otherwise applies a second percentage
+       to each column, even when the child widths are set with !important. */
+    :is(
+        #content,
+        #content > .thin,
+        #content > .torrents_details,
+        #content > .torrents_details > .thin
+      ):has(> .sidebar):has(> .main_column) {
+      display: grid !important;
+      grid-template-columns: minmax(0, 1fr) var(--aw-side) !important;
+      grid-template-rows: auto !important;
+      gap: var(--aw-gap) !important;
+      align-items: start;
+
+      > :is(.sidebar, .main_column) {
+        box-sizing: border-box;
+        width: 100% !important;
+        min-width: 0;
+        max-width: none !important;
+        margin-inline: 0 !important;
+        grid-row: 2 !important;
+      }
+
+      > .sidebar {
+        grid-column: 2 !important;
+      }
+
+      > .main_column {
+        grid-column: 1 !important;
+      }
+
+      > :is(.header, h2) {
+        grid-column: 1 / -1 !important;
+        grid-row: 1 !important;
+      }
+    }
+
+    #content
+      :is(
+        .forum_index,
+        .forum_post,
+        .request_table,
+        .collage_table,
+        .search_form,
+        .filter_torrents,
+        .latest_topics,
+        #shoutbox
+      ) {
+      box-sizing: border-box;
+      width: 100%;
+      max-width: 100%;
+    }
+
+    /* Some detail layouts put a separate panel above the sidebar. */
+    #content > .torrents_details > .thin:has(> .box):has(> .sidebar):has(> .main_column) {
+      > .main_column {
+        grid-row: 2 / 4 !important;
+      }
+      > .box {
+        grid-area: 2 / 2 !important;
+        min-width: 0;
+      }
+      > .sidebar {
+        grid-row: 3 !important;
+      }
+    }
+
+    #userinfo,
+    #userinfo a {
+      font-size: var(--aw-info-font);
+    }
+    #searchbars input {
+      font-size: var(--aw-search-font);
+    }
+    #content #shouts {
+      height: var(--aw-shout);
+      overflow: auto;
+    }
+    #content .news_post .body {
+      font-size: var(--aw-news);
+    }
+    #content .search_form {
+      padding-block: var(--aw-filter);
+    }
+    #content :is(.forum_index, .request_table, .collage_table) td {
+      font-size: var(--aw-list);
+    }
+    #content :is(.forum_index, .forum_post, .request_table, .collage_table) td {
+      padding: var(--aw-cell);
+      line-height: var(--aw-leading);
+    }
+    #content :is(.browse_poster, .poster_wraper) {
+      width: var(--aw-thumb) !important;
+    }
+    #content .poster_wrap {
+      height: calc(var(--aw-thumb) * 1.5) !important;
+    }
+    #content .forum_post td.body {
+      font-size: var(--aw-post);
+      width: auto;
+    }
+
+    #content .filter_torrents :is(.box.pad .cat_list, .country_list) {
+      width: 100%;
+      left: auto;
+    }
+
+    #content #ant-userscript-gallery-container {
+      grid-template-columns: repeat(auto-fill, minmax(var(--aw-poster), 1fr));
+      gap: var(--aw-gallery-gap);
+    }
+
+    #content :is(.ant-userscript-gallery-group, .ant-userscript-gallery-image) {
+      width: var(--aw-poster);
+      max-width: 100%;
+    }
+
+    #content .ant-userscript-gallery-image {
+      height: auto;
+      max-height: none;
+    }
+
+    #content :is(.sidebar, .main_column) > .box,
+    #content .torrent_table {
+      box-sizing: border-box;
+      width: 100% !important;
+      max-width: 100%;
+    }
+
+    #content .sidebar #covers img:not(.details_seen_icon, .details_seen_wrapper *) {
+      display: block;
+      width: var(--aw-cover) !important;
+      max-width: 100% !important;
+      height: auto !important;
+    }
+
+    #content :is(.bbcode, .forum_post .body, .box .body) img {
+      max-width: min(100%, var(--aw-image));
+    }
+
+    #content .torrent_table > tbody > tr > td {
+      font-size: var(--aw-row);
+      line-height: var(--aw-leading);
+      padding: var(--aw-cell);
+    }
+
+    &:not([data-ant-wide='layout']) {
+      background-color: var(--aw-background);
+      color-scheme: dark;
+
+      body,
+      #wrapper,
+      #content {
+        background-color: var(--aw-background);
+        color: var(--aw-text);
+        font:
+          var(--aw-font) Tahoma,
+          Helvetica,
+          Geneva,
+          sans-serif;
+      }
+
+      body[class*='style_bg_'] {
+        background-image: none !important;
+      }
+
+      #header,
+      #searchbars,
+      #menu > ul > li {
+        background: transparent !important;
+      }
+
+      #menu > ul > li > a:hover {
+        background: var(--aw-panel);
+      }
+
+      #content :is(.forum_index, .forum_post, .request_table, .collage_table) {
+        background: var(--aw-panel);
+        color: var(--aw-text);
+      }
+
+      :is(#content, #menu, #userinfo, #footer) a:not(:hover) {
+        color: var(--aw-link);
+      }
+
+      :is(#content, #menu, #userinfo, #footer) a:is(:hover, :focus-visible) {
+        color: var(--aw-hover);
+        text-decoration: underline;
+      }
+
+      #menu > ul > li > a {
+        color: var(--aw-nav-color);
+        background-color: #0006;
+        border-radius: var(--aw-radius);
+      }
+
+      #content .box,
+      #content .torrent_table > tbody > tr {
+        background: var(--aw-panel);
+        color: var(--aw-text);
+      }
+
+      #content .box {
+        background-color: var(--aw-panel) !important;
+        border: var(--aw-border) solid var(--aw-edge);
+        margin-bottom: var(--aw-panel-gap);
+      }
+
+      #content :is(.head, .colhead, .colhead_dark),
+      #content .torrent_table > tbody > tr.colhead,
+      #content .torrent_table > thead > tr {
+        background: var(--aw-gradient) !important;
+        border-bottom: var(--aw-border) solid var(--aw-edge);
+        color: var(--aw-text);
+        padding: var(--aw-heading-pad);
+        font-weight: bold;
+      }
+
+      #content .box > .body {
+        padding: var(--aw-panel-pad);
+      }
+
+      #content .torrent_table > tbody > tr > td {
+        border-top: var(--aw-border) solid var(--aw-edge);
+      }
+
+      :is(#searchbars, #content)
+        :is(
+          input[type='text'],
+          input[type='search'],
+          select,
+          textarea,
+          button,
+          input[type='submit']
+        ) {
+        background-color: var(--aw-control);
+        border: var(--aw-border) solid var(--aw-edge);
+        border-radius: var(--aw-radius);
+        color: var(--aw-control-text);
+        padding: var(--aw-field-pad);
+      }
+    }
+  }
+}

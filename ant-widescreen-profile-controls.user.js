@@ -1,0 +1,1234 @@
+// ==UserScript==
+// @name         ANT Widescreen Profile Controls
+// @namespace    https://github.com/Audionut/add-trackers
+// @version      1.0.0
+// @description  Customize Anthelion layouts with real page previews and reversible local previews.
+// @author       Audionut
+// @match        https://anthelion.me/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_addValueChangeListener
+// @noframes
+// @run-at       document-start
+// ==/UserScript==
+(function () {
+  'use strict';
+  const key = 'ant_widescreen_v1';
+  let root;
+  let external = false;
+  const style = document.createElement('style');
+  style.dataset.antWideSheet = '';
+  const fields = [
+    ['layout', 'Layout width', 2000, 1200, 3200],
+    ['sidebar', 'Sidebar width', 450, 260, 800],
+    ['gap', 'Column gap', 5, 0, 40],
+    ['menu', 'Menu width', 1500, 900, 2600],
+    ['search', 'Search field width', 180, 120, 420],
+    ['image', 'BBCode image limit', 1450, 800, 2800],
+    ['poster', 'Gallery poster width', 184, 100, 420],
+    ['menu-font', 'Menu text', 20, 12, 32],
+    ['title', 'Page title', 30, 16, 48],
+    ['row', 'Torrent text', 15, 12, 24]
+  ];
+  let timer, dialog, status, keep;
+  function supportedRoute() {
+    const actions = new URLSearchParams(location.search).getAll('action');
+    const forumView =
+      location.pathname === '/forums.php' &&
+      actions.length === 1 &&
+      ['viewforum', 'viewthread'].includes(actions[0]);
+    return (
+      /^\/(?:index\.php|torrents\.php|bookmarks\.php|top10\.php|forums\.php|artist\.php|collages?\.php|requests\.php)?$/.test(
+        location.pathname
+      ) &&
+      (!actions.length || forumView) &&
+      location.hash !== '#ant-wide-off'
+    );
+  }
+
+  function previewablePage() {
+    return (
+      supportedRoute() &&
+      document.querySelector('#content') &&
+      !document.querySelector('input[type="password"], #site_extstyle_tr input[name="styleurl"]')
+    );
+  }
+  function supported() {
+    return (
+      previewablePage() &&
+      matchMedia('(min-width: 1200px)').matches &&
+      CSS.supports('selector(&:has(> .sidebar))')
+    );
+  }
+
+  function recoveryUrl() {
+    const links = document.querySelectorAll(
+      '#userinfo a[href],#nav_links a[href],#user_menu a[href]'
+    );
+    for (const edit of [true, false]) {
+      for (const link of links) {
+        let url;
+        try {
+          url = new URL(link.href, location.href);
+        } catch {
+          continue;
+        }
+        if (url.origin !== location.origin || url.pathname !== '/user.php') continue;
+        const params = url.searchParams;
+        if (
+          edit
+            ? params.get('action') !== 'edit'
+            : params.has('action') || !link.closest('#userinfo')
+        )
+          continue;
+        const id = params.get(edit ? 'userid' : 'id');
+        if (/^[1-9]\d*$/.test(id))
+          return '/user.php?action=edit&userid=' + id + '#ant-wide-recovery';
+      }
+    }
+    return null;
+  }
+
+  let leaveRecovery;
+  function recoverProfile() {
+    if (location.hash !== '#ant-wide-recovery') {
+      leaveRecovery?.();
+      leaveRecovery = null;
+      return;
+    }
+    if (
+      location.pathname !== '/user.php' ||
+      location.hash !== '#ant-wide-recovery' ||
+      new URLSearchParams(location.search).get('action') !== 'edit'
+    )
+      return;
+    const field = document.querySelector('#site_extstyle_tr #styleurl');
+    if (!field || document.getElementById('ant-wide-clear')) return;
+    // Only this explicit recovery tab bypasses author styles. Never submit the form.
+    const sheets = [...document.styleSheets].filter((sheet) => !sheet.disabled);
+    for (const sheet of sheets) sheet.disabled = true;
+    const hidden = new Map();
+    for (const control of [field, field.form?.querySelector('#submit')]) {
+      for (let node = control; node; node = node.parentElement) {
+        if (node.style.display === 'none') {
+          hidden.set(node, node.style.cssText);
+          node.style.removeProperty('display');
+        }
+      }
+    }
+    const button = document.createElement('button');
+    leaveRecovery = () => {
+      button.remove();
+      for (const sheet of sheets) sheet.disabled = false;
+      for (const [node, cssText] of hidden) node.style.cssText = cssText;
+    };
+    button.type = 'button';
+    button.id = 'ant-wide-clear';
+    button.textContent = 'Clear external URL for recovery';
+    button.onclick = () => {
+      field.value = '';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+      button.textContent = 'URL cleared. Review and click Save profile to confirm.';
+      field.focus();
+    };
+    field.after(button);
+    field.scrollIntoView({ block: 'center' });
+    field.focus({ preventScroll: true });
+  }
+
+  const pages = {
+    home: 'Home',
+    browse: 'Browse films',
+    film: 'Film details',
+    bookmarks: 'Bookmarks',
+    top: 'Top 10',
+    artist: 'Artists',
+    collections: 'Collections',
+    requests: 'Requests',
+    forums: 'Forums',
+    thread: 'Forum threads'
+  };
+
+  function pageType() {
+    const query = new URLSearchParams(location.search);
+    switch (location.pathname) {
+      case '/torrents.php':
+        return query.has('id') ||
+          query.has('torrentid') ||
+          document.querySelector('.torrents_details')
+          ? 'film'
+          : 'browse';
+      case '/forums.php':
+        return query.get('action') === 'viewthread' ? 'thread' : 'forums';
+      case '/bookmarks.php':
+        return 'bookmarks';
+      case '/top10.php':
+        return 'top';
+      case '/artist.php':
+        return 'artist';
+      case '/collage.php':
+      case '/collages.php':
+        return 'collections';
+      case '/requests.php':
+        return 'requests';
+      default:
+        return 'home';
+    }
+  }
+
+  const extra = [
+    ['dark', 'PTP colours', true],
+    ['linked', 'Scale widths with layout', true],
+    ['font', 'Body text', 15, 11, 24],
+    ['background', 'Page', '#000000'],
+    ['panel', 'Panels', '#333333'],
+    ['text', 'Text', '#ffffff'],
+    ['link', 'Links', '#c5c5c5'],
+    ['hover', 'Hover', '#ffffff'],
+    ['edge', 'Borders', '#555555'],
+    ['heading', 'Heading gradient', '#171717'],
+    ['heading-end', 'Gradient end', '#000000'],
+    ['control', 'Form fields', '#212121'],
+    ['control-text', 'Field text', '#dddddd'],
+    ['nav-color', 'Menu links', '#f2f2f2'],
+    ['pad-x', 'Page sides', 19, 0, 80],
+    ['pad-y', 'Page top and bottom', 15, 0, 80],
+    ['nav-gap', 'Navigation gap', 10, 0, 48],
+    ['nav-pad', 'Menu link padding', 10, 0, 40],
+    ['radius', 'Corner radius', 5, 0, 30],
+    ['panel-pad', 'Panel padding', 10, 0, 48],
+    ['panel-gap', 'Panel spacing', 15, 0, 60],
+    ['heading-pad', 'Heading padding', 4, 0, 32],
+    ['cell', 'Cell padding', 5, 0, 24],
+    ['field-pad', 'Input padding', 5, 0, 16],
+    ['border', 'Border thickness', 1, 0, 5],
+    ['search-font', 'Search text', 14, 10, 24],
+    ['info-font', 'User bar text', 13, 10, 22],
+    ['side-limit', 'Sidebar cap (%)', 34, 20, 48, '%'],
+    ['leading', 'Line height (%)', 143, 110, 220, '%'],
+    ['gallery-gap', 'Gallery gap', 10, 0, 50],
+    ['cover', 'Cover width (%)', 100, 40, 100, '%'],
+    ['shout', 'Shoutbox height', 300, 120, 900],
+    ['post', 'Post text', 15, 11, 28],
+    ['filter', 'Filter spacing', 8, 0, 40],
+    ['list', 'List text', 15, 11, 24],
+    ['news', 'News text', 15, 11, 26],
+    ['thumb', 'List poster width', 100, 60, 240]
+  ];
+  fields.push(...extra);
+  const groups = {
+    Layout: 'layout sidebar gap dark linked font title',
+    'Navigation & search': 'menu menu-font nav-gap nav-pad search search-font info-font',
+    'Spacing & borders':
+      'pad-x pad-y side-limit panel-pad panel-gap heading-pad radius border field-pad',
+    'Tables & images': 'row cell leading image poster gallery-gap cover thumb',
+    'Theme colours':
+      'background panel text link hover edge heading heading-end control control-text nav-color',
+    'Page elements': 'shout news post filter list'
+  };
+  const specific = {
+    home: 'news shout',
+    browse: 'poster gallery-gap thumb filter row',
+    film: 'cover row image',
+    bookmarks: 'poster gallery-gap thumb row',
+    top: 'row thumb cell',
+    artist: 'cover image row',
+    collections: 'list filter cell',
+    requests: 'list filter cell',
+    forums: 'list cell',
+    thread: 'post image cell'
+  };
+
+  function sanitize(input, partial = false) {
+    const result = {};
+    for (const [name, , initial, min, max] of fields) {
+      const value = input?.[name];
+      const valid =
+        typeof initial === 'boolean'
+          ? typeof value === 'boolean'
+          : typeof initial === 'string'
+            ? typeof value === 'string' && /^#[a-f0-9]{6}$/i.test(value)
+            : Number.isInteger(value) && value >= min && value <= max;
+      if (valid) result[name] = value;
+      else if (!partial) result[name] = initial;
+    }
+    return result;
+  }
+
+  function read() {
+    const saved = GM_getValue(key, null);
+    const overrides = {};
+    for (const id of Object.keys(pages)) overrides[id] = sanitize(saved?.overrides?.[id], true);
+    return { ...sanitize(saved), enabled: saved?.enabled, overrides };
+  }
+
+  function resolved(config, id) {
+    return { ...config, ...config.overrides[id] };
+  }
+
+  function sheet(settings, includeLayout = true) {
+    const vars = fields
+      .filter(([, , v]) => typeof v !== 'boolean')
+      .map(
+        ([name, , v, , , unit]) =>
+          `--aw-${name}:${settings[name]}${typeof v === 'number' ? unit || 'px' : ''};`
+      )
+      .join('');
+    // Only the external file carries the installation marker before the media block.
+    return `html[data-ant-wide]{${vars}}\n${includeLayout ? css.slice(css.indexOf('@media')) : ''}`;
+  }
+
+  function clear() {
+    root.toggleAttribute('data-ant-wide-off', true);
+    root.removeAttribute('data-ant-wide');
+    style.remove();
+    clearTimeout(timer);
+    dialog?.classList.remove('trial');
+    if (keep) keep.disabled = true;
+  }
+
+  function apply(config, early = false) {
+    clear();
+    if (config.enabled === false || !(early ? supportedRoute() : supported())) return;
+    root.removeAttribute('data-ant-wide-off');
+    // No local preference yet. Let an installed stylesheet run with its defaults.
+    if (config.enabled !== true) return;
+    const settings = resolved(config, pageType());
+    style.textContent = sheet(settings, !external);
+    document.head.append(style);
+    root.dataset.antWide = settings.dark ? 'dark' : 'layout';
+  }
+
+  function restore() {
+    apply(read());
+    if (status)
+      status.textContent = style.isConnected
+        ? 'Enabled'
+        : getComputedStyle(root).getPropertyValue('--aw-side')
+          ? 'Stylesheet defaults'
+          : 'Disabled on this page';
+  }
+
+  function disable() {
+    clear();
+    dialog?.close();
+    GM_setValue(key, { ...read(), enabled: false });
+  }
+
+  const routes = {
+    home: '/index.php',
+    browse: '/torrents.php',
+    bookmarks: '/bookmarks.php',
+    top: '/top10.php',
+    collections: '/collages.php',
+    requests: '/requests.php',
+    forums: '/forums.php'
+  };
+  const details = {
+    film: ['/torrents.php', 'id'],
+    artist: ['/artist.php', 'id'],
+    thread: ['/forums.php', 'threadid']
+  };
+
+  // Build the copy in a detached document so parsing never starts scripts or loads assets.
+  function snapshot(html) {
+    const copy = document.implementation.createHTMLDocument('');
+    if (html === undefined) {
+      copy.replaceChild(copy.importNode(root, true), copy.documentElement);
+    } else copy.documentElement.innerHTML = html;
+    if (!copy.querySelector('#content') || copy.querySelector('input[type=password]')) {
+      throw new Error('No previewable content. Check your login and page selection.');
+    }
+    copy
+      .querySelectorAll(
+        'script,noscript,base,meta,iframe,frame,object,embed,portal,template,video,audio,source,track,svg,link:not([rel="stylesheet" i]),input[type=hidden],style[data-ant-wide-sheet],#ant-wide-link'
+      )
+      .forEach((node) => node.remove());
+    for (const node of copy.querySelectorAll('*')) {
+      for (const attr of [...node.attributes]) {
+        if (
+          /^on|^(?:action|formaction|autofocus|ping|target|srcdoc|nonce|contenteditable|is)$/i.test(
+            attr.name
+          )
+        )
+          node.removeAttribute(attr.name);
+      }
+      if (node.matches('a,area')) node.removeAttribute('href');
+      if (node.matches('textarea')) node.value = node.textContent = '';
+      if (node.matches('input:not([type=button],[type=submit],[type=reset])')) {
+        node.value = '';
+        node.removeAttribute('value');
+      }
+    }
+    return copy;
+  }
+
+  function setupPreview(shadow, draft, host) {
+    const $ = (selector) => shadow.querySelector(selector);
+    const frame = $('iframe'),
+      message = $('#source'),
+      picker = $('#item'),
+      item = $('#itemId');
+    const cache = new Map(),
+      choices = new Map();
+    const current = previewablePage() ? pageType() : null;
+    let selected, controller, liveStyle;
+    const ready = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+    frame.srcdoc = `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; form-action 'none'; base-uri 'none'"><meta name="referrer" content="no-referrer">`;
+
+    function update() {
+      if (!liveStyle) return;
+      const settings = resolved(draft, selected);
+      liveStyle.textContent = sheet(settings);
+      frame.contentDocument.documentElement.dataset.antWide = settings.dark ? 'dark' : 'layout';
+    }
+
+    async function load() {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      liveStyle = null;
+      frame.style.visibility = 'hidden';
+      const id = choices.get(selected);
+      const local = selected === current && !id;
+      let path = routes[selected];
+      if (selected === 'collections' && document.querySelector('#menu a[href*="collage.php"]'))
+        path = '/collage.php';
+      if (details[selected] && !local) {
+        if (!id) {
+          message.textContent =
+            'Choose a linked item or enter an ID.' +
+            (selected === 'thread' ? ' Loading a thread may mark it as read.' : '');
+          return;
+        }
+        const [route, param] = details[selected];
+        path = route + '?' + (selected === 'thread' ? 'action=viewthread&' : '') + param + '=' + id;
+      }
+      message.textContent = 'Loading ' + pages[selected] + '…';
+      try {
+        let copy = cache.get(path);
+        if (local) copy = snapshot();
+        else if (!copy) {
+          const response = await fetch(path, {
+            credentials: 'same-origin',
+            mode: 'same-origin',
+            redirect: 'error',
+            signal
+          });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          copy = snapshot(await response.text());
+          if (signal.aborted) return;
+          if (cache.size >= 10) cache.delete(cache.keys().next().value);
+          cache.set(path, copy);
+        }
+        await ready;
+        if (signal.aborted || !host.isConnected) return;
+        const doc = frame.contentDocument;
+        doc.head.querySelectorAll('style,link').forEach((node) => node.remove());
+        for (const node of copy.head.querySelectorAll('style,link'))
+          doc.head.append(doc.importNode(node, true));
+        doc.documentElement.className = copy.documentElement.className;
+        doc.body.replaceWith(doc.importNode(copy.body, true));
+        doc.body.inert = true;
+        liveStyle = doc.createElement('style');
+        doc.head.append(liveStyle);
+        update();
+        doc.scrollingElement.scrollTop = 0;
+        frame.style.visibility = 'visible';
+        message.textContent = local
+          ? 'Current tab · read-only'
+          : pages[selected] + ' · read-only' + (id ? ' #' + id : '');
+      } catch {
+        if (!signal.aborted)
+          message.textContent = 'Preview unavailable. Open that page and launch Widescreen there.';
+      }
+    }
+
+    function select(type) {
+      if (type === selected) {
+        update();
+        return;
+      }
+      selected = type;
+      $('#detail').hidden = !details[type];
+      if (details[type]) {
+        const [route, param] = details[type];
+        item.value = choices.get(type) || '';
+        picker.replaceChildren(new Option('Linked items…', ''));
+        const seen = new Set();
+        for (const link of document.querySelectorAll('#content a[href]')) {
+          let url;
+          try {
+            url = new URL(link.href);
+          } catch {
+            continue;
+          }
+          const id = url.searchParams.get(param);
+          if (
+            url.origin !== location.origin ||
+            url.pathname !== route ||
+            !/^[1-9]\d*$/.test(id) ||
+            seen.has(id)
+          )
+            continue;
+          seen.add(id);
+          picker.add(new Option('#' + id + ' ' + link.textContent.trim().slice(0, 55), id));
+          if (seen.size >= 80) break;
+        }
+        picker.hidden = !seen.size;
+        $('#current').hidden = selected !== current;
+      }
+      load();
+    }
+    picker.onchange = () => {
+      item.value = picker.value;
+    };
+    $('#current').onclick = () => {
+      choices.delete(selected);
+      item.value = picker.value = '';
+      load();
+    };
+    $('#load').onclick = () => {
+      if (!item.reportValidity()) return;
+      choices.set(selected, item.value);
+      load();
+    };
+    return { select, close: () => controller?.abort() };
+  }
+
+  function openControls() {
+    if (dialog?.open) return;
+    const draft = read();
+    let scope = '',
+      example = pageType();
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = `
+    <style>
+    *{box-sizing:border-box}dialog{position:fixed;inset:0;margin:0;width:100%;height:100dvh;max-width:none;max-height:none;border:0;padding:0;z-index:2147483647;color-scheme:dark;background:#10141b;color:#e9eef6;font:14px/1.45 system-ui}
+    dialog[open]{display:flex;flex-direction:column}
+    header,footer,.toolbar,label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    header,footer{background:#191f29;padding:14px 22px;border-block:1px solid #303946}
+    strong{font-size:19px}output{color:#92dfcd;margin-right:auto}
+    main{display:grid;grid-template-columns:190px 350px minmax(0,1fr);min-height:0;flex:1}
+    nav,section,article{padding:16px;overflow:auto}nav,section{border-right:1px solid #303946}
+    section{background:#151b24}article{background:#222b38}
+    button,input,select{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #455264;background:#242e3b;color:inherit}
+    button,select,summary{cursor:pointer}button:hover,summary:hover{color:#83e8d5;border-color:#83e8d5}
+    nav button{display:block;text-align:left;width:100%;background:none;border-color:transparent;margin-bottom:4px}
+    nav button:first-child{margin-bottom:18px}nav button[aria-pressed=true],#keep:enabled,#trial{background:#86e3ce;color:#102421;font-weight:600}
+    button:disabled{opacity:.45;cursor:default}#disable{color:#ffb7ae}small,p{color:#abb9ce}
+    label{margin:10px 0;flex-wrap:nowrap}label span{flex:1}input[type=number]{width:85px}input[type=color]{padding:2px;width:85px;height:32px}
+    input[type=checkbox]{width:20px;height:20px;accent-color:#86e3ce}label button{padding:4px 7px}
+    details{border-top:1px solid #36404e;padding:12px 0}summary{font-weight:600}
+    .toolbar{margin-bottom:14px}#stage{overflow:hidden;border-radius:8px}iframe{border:0;transform-origin:top left;background:#111;display:block}
+    dialog.trial{inset:auto 12px 12px auto;width:auto;height:auto;border:1px solid #86e3ce;border-radius:8px}
+    .trial main,.trial header,.trial #trial,.trial #defaults,.trial #save{display:none}
+    @media(max-width:1000px){main{display:block;overflow:auto}nav button{display:inline-block;width:auto}nav button:first-child{margin:0}#stage{min-height:340px}}
+    </style>
+    <dialog aria-label="Widescreen settings">
+    <header><strong>Widescreen</strong><output aria-live="polite"></output><a id="recovery" target="_blank" rel="noopener" style="color:#a9d8ff" hidden>Recover profile stylesheet ↗</a><button id="disable">Disable widescreen</button><button id="close">Close ×</button></header>
+    <main><nav></nav><section></section><article>
+    <div class="toolbar"><strong>Page preview</strong><select aria-label="Preview page" id="example"></select>
+    <select aria-label="Preview width" id="size">${[1200, 1440, 1920, 2200, 2560, 3200].map((n) => `<option ${n === 2200 ? 'selected' : ''}>${n}</option>`).join('')}</select> px</div>
+    <div id="detail" hidden><select aria-label="Linked items" id="item" style="max-width:40%"></select>
+    <input id="itemId" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,14}" placeholder="Page ID" aria-label="Page ID" required style="width:110px">
+    <button id="load">Load</button> <button id="current">Current tab</button></div>
+    <p id="source" aria-live="polite"></p>
+    <div id="stage"><iframe sandbox="allow-same-origin" referrerpolicy="no-referrer" title="Anthelion page preview"></iframe></div>
+    <p>Scripts and navigation are off inside previews. Esc cancels.</p>
+    </article></main>
+    <footer><button id="trial">Try current tab · 30s</button><button id="defaults">Reset section</button>
+    <button id="save">Save &amp; disable</button><button id="keep" disabled>Keep &amp; enable</button><button id="back">Cancel</button></footer>
+    </dialog>`;
+    const $ = (s) => shadow.querySelector(s);
+    const recovery = recoveryUrl();
+    if (recovery) {
+      $('#recovery').href = recovery;
+      $('#recovery').hidden = false;
+    }
+    dialog = $('dialog');
+    status = $('output');
+    keep = $('#keep');
+    $('#trial').textContent = 'Try current tab · ' + pages[pageType()] + ' · 30s';
+    const section = $('section'),
+      frame = $('iframe');
+    function fit() {
+      const width = Number($('#size').value);
+      const scale = Math.min(1, $('#stage').clientWidth / width);
+      if (!scale) return;
+      const height = Math.max(340, $('article').clientHeight - 150);
+      frame.width = width;
+      frame.height = Math.ceil(height / scale);
+      frame.style.transform = `scale(${scale})`;
+      $('#stage').style.height = height + 'px';
+    }
+    const observer = new ResizeObserver(fit);
+    const preview = setupPreview(shadow, draft, host);
+    function draw() {
+      preview.select(example);
+      fit();
+    }
+    function render() {
+      const expanded = [...section.querySelectorAll('details[open] summary')].map(
+        (node) => node.textContent
+      );
+      const target = scope ? draft.overrides[scope] : draft;
+      const values = resolved(draft, scope);
+      for (const button of shadow.querySelectorAll('nav button'))
+        button.setAttribute('aria-pressed', button.value === scope);
+      $('#example').value = example;
+      $('#example').disabled = !!scope;
+      section.innerHTML = `<strong>${pages[scope] || 'Main settings'}</strong><p>${scope ? 'Inherits Main. ↶ clears a local override.' : 'Defaults for every page. Sizes in pixels unless marked.'}</p>`;
+      const highlights = scope ? specific[scope].split(' ') : [];
+      function add(container, name) {
+        const [, label, initial, min, max] = fields.find((f) => f[0] === name);
+        const row = document.createElement('label');
+        row.innerHTML = `<span>${label}</span><input name="${name}"><button title="Reset ${label}" type="button">↶</button>`;
+        const input = row.querySelector('input'),
+          reset = row.querySelector('button');
+        input.type =
+          typeof initial === 'boolean'
+            ? 'checkbox'
+            : typeof initial === 'string'
+              ? 'color'
+              : 'number';
+        if (input.type === 'checkbox') input.checked = values[name];
+        else input.value = values[name];
+        if (input.type === 'number') {
+          input.min = min;
+          input.max = max;
+          input.required = true;
+        }
+        reset.disabled = scope ? !Object.hasOwn(target, name) : values[name] === initial;
+        reset.onclick = (e) => {
+          e.preventDefault();
+          if (scope) delete target[name];
+          else target[name] = initial;
+          render();
+        };
+        function edit() {
+          if (!input.validity.valid) return;
+          const value =
+            input.type === 'checkbox'
+              ? input.checked
+              : input.type === 'number'
+                ? input.valueAsNumber
+                : input.value;
+          if (name === 'layout' && resolved(draft, scope).linked) {
+            const ratio = value / values.layout;
+            for (const k of ['sidebar', 'gap', 'menu', 'search', 'image', 'poster']) {
+              const [, , , lo, hi] = fields.find((f) => f[0] === k);
+              target[k] = Math.max(lo, Math.min(hi, Math.round(values[k] * ratio)));
+              const sibling = section.querySelector(`[name="${k}"]`);
+              sibling.value = target[k];
+              sibling.nextElementSibling.disabled = false;
+            }
+          }
+          target[name] = value;
+          reset.disabled = false;
+          draw();
+        }
+        if (name === 'layout') input.onfocus = () => Object.assign(values, resolved(draft, scope));
+        input.oninput = edit;
+        input.onchange = () => {
+          if (!input.validity.valid) input.value = resolved(draft, scope)[name];
+          else edit();
+        };
+        container.append(row);
+      }
+      for (const name of highlights) add(section, name);
+      for (const [title, names] of Object.entries(groups)) {
+        const keys = names.split(' ').filter((k) => !highlights.includes(k));
+        if (!keys.length || (scope && title === 'Page elements')) continue;
+        const block = document.createElement('details');
+        block.open = title === 'Layout' || expanded.includes(title);
+        block.innerHTML = `<summary>${title}</summary>`;
+        for (const name of keys) add(block, name);
+        section.append(block);
+      }
+      draw();
+    }
+    for (const [id, title] of Object.entries({ '': 'Main settings', ...pages })) {
+      const button = document.createElement('button');
+      button.value = id;
+      button.textContent = title;
+      button.onclick = () => {
+        scope = id;
+        example = id || example;
+        render();
+      };
+      $('nav').append(button);
+      if (id) $('#example').add(new Option(title, id));
+    }
+    $('#example').onchange = (e) => {
+      example = e.target.value;
+      draw();
+    };
+    $('#size').onchange = fit;
+    $('#defaults').onclick = () => {
+      if (scope) draft.overrides[scope] = {};
+      else Object.assign(draft, sanitize(null));
+      render();
+    };
+    $('#trial').onclick = () => {
+      if (!supported()) {
+        status.textContent = 'Try a supported desktop page at least 1200px wide.';
+        return;
+      }
+      apply({ ...draft, enabled: true });
+      if (!style.sheet || !getComputedStyle(root).getPropertyValue('--aw-side')) {
+        restore();
+        status.textContent = 'Preview failed. Nothing saved.';
+        return;
+      }
+      dialog.classList.add('trial');
+      keep.disabled = false;
+      timer = setTimeout(restore, 30000);
+    };
+    keep.onclick = () => {
+      if (keep.disabled || !supported()) return;
+      GM_setValue(key, { ...draft, enabled: true });
+      dialog.close();
+    };
+    $('#save').onclick = () => {
+      GM_setValue(key, { ...draft, enabled: false });
+      restore();
+      status.textContent = 'Saved · widescreen disabled';
+    };
+    $('#disable').onclick = disable;
+    $('#close').onclick = () => dialog.close();
+    $('#back').onclick = () => (dialog.classList.contains('trial') ? restore() : dialog.close());
+    function escape(e) {
+      if (e.key === 'Escape') dialog.close();
+    }
+    window.addEventListener('keydown', escape);
+    dialog.onclose = () => {
+      preview.close();
+      observer.disconnect();
+      window.removeEventListener('keydown', escape);
+      host.remove();
+      status = keep = null;
+      restore();
+    };
+    document.body.append(host);
+    dialog.show();
+    observer.observe($('article'));
+    restore();
+    render();
+  }
+
+  const css = String.raw`
+/* ANT Widescreen. The userscript supplies optional per-page overrides. */
+:root {
+  --aw-external: 2;
+}
+
+@media screen and (min-width: 1200px) {
+  :where(html) {
+    --aw-layout: 2000px;
+    --aw-sidebar: 450px;
+    --aw-gap: 5px;
+    --aw-menu: 1500px;
+    --aw-search: 180px;
+    --aw-image: 1450px;
+    --aw-poster: 184px;
+    --aw-menu-font: 20px;
+    --aw-title: 30px;
+    --aw-row: 15px;
+    --aw-font: 15px;
+    --aw-background: #000000;
+    --aw-panel: #333333;
+    --aw-text: #ffffff;
+    --aw-link: #c5c5c5;
+    --aw-hover: #ffffff;
+    --aw-edge: #555555;
+    --aw-heading: #171717;
+    --aw-heading-end: #000000;
+    --aw-control: #212121;
+    --aw-control-text: #dddddd;
+    --aw-nav-color: #f2f2f2;
+    --aw-pad-x: 19px;
+    --aw-pad-y: 15px;
+    --aw-nav-gap: 10px;
+    --aw-nav-pad: 10px;
+    --aw-radius: 5px;
+    --aw-panel-pad: 10px;
+    --aw-panel-gap: 15px;
+    --aw-heading-pad: 4px;
+    --aw-cell: 5px;
+    --aw-field-pad: 5px;
+    --aw-border: 1px;
+    --aw-search-font: 14px;
+    --aw-info-font: 13px;
+    --aw-side-limit: 34%;
+    --aw-leading: 143%;
+    --aw-gallery-gap: 10px;
+    --aw-cover: 100%;
+    --aw-shout: 300px;
+    --aw-post: 15px;
+    --aw-filter: 8px;
+    --aw-list: 15px;
+    --aw-news: 15px;
+    --aw-thumb: 100px;
+  }
+
+  html:not([data-ant-wide-off]):not(:has(input[type='password'], #site_extstyle_tr)):is(
+      [data-ant-wide],
+      :where(
+        :has(
+          > body:is(
+              #index,
+              #torrents,
+              #bookmarks,
+              #top10,
+              #artist,
+              #collage,
+              #collages,
+              #requests,
+              #forums
+            )
+        )
+      )
+    ) {
+    --aw-side: min(var(--aw-sidebar), var(--aw-side-limit));
+    --aw-gradient: linear-gradient(var(--aw-heading), var(--aw-heading-end));
+
+    body,
+    #wrapper,
+    #header,
+    #content,
+    #content div.thin,
+    #content .torrents_details,
+    #alerts,
+    #footer {
+      box-sizing: border-box;
+      width: 100% !important;
+      min-width: 0 !important;
+      max-width: var(--aw-layout) !important;
+      margin-inline: auto !important;
+    }
+
+    body {
+      margin-block: 0;
+    }
+    #userinfo > ul,
+    #menu > ul {
+      list-style: none;
+    }
+    #userinfo > ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--aw-nav-gap);
+      justify-content: flex-end;
+      padding: 0;
+    }
+    #menu > ul > li {
+      position: relative;
+    }
+    #menu > ul > li > a {
+      display: block;
+    }
+    #menu > ul > .nav_dropdown > div {
+      position: absolute;
+      z-index: 1000;
+      background: var(--aw-panel);
+      visibility: hidden;
+    }
+    #menu > ul > .nav_dropdown:is(:hover, :focus-within) > div {
+      visibility: visible;
+    }
+    #menu > ul > .nav_dropdown:is(:hover, :focus-within) > div > a {
+      display: block;
+      padding: var(--aw-field-pad) var(--aw-nav-pad);
+    }
+    #content table {
+      border-collapse: collapse;
+    }
+    #content :is(.forum_index, .collage_table, .request_table, .torrent_table, .forum_post) {
+      width: 100%;
+    }
+    #content :is(.sidebar, .main_column) img {
+      max-width: 100%;
+    }
+
+    #content {
+      padding: var(--aw-pad-y) var(--aw-pad-x);
+      overflow-wrap: anywhere;
+      overflow-x: auto;
+    }
+
+    #menu {
+      width: 100% !important;
+      max-width: var(--aw-menu) !important;
+      margin-inline: auto;
+    }
+
+    #menu > ul,
+    #searchbars {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: 5px var(--aw-nav-gap);
+      height: auto;
+      padding-inline: 0;
+    }
+
+    #menu,
+    #searchbars {
+      height: auto !important;
+    }
+
+    #menu > ul > li {
+      flex: 0 1 auto;
+      min-width: max-content;
+    }
+
+    #menu > ul > .nav_dropdown > div {
+      top: 100%;
+      margin-top: 0;
+      min-width: 100%;
+      width: max-content;
+    }
+
+    #menu > ul > .nav_dropdown:last-child > div {
+      left: auto;
+      right: 0;
+    }
+
+    #searchbars > .search_form {
+      flex: 0 1 var(--aw-search);
+      margin: 0;
+    }
+
+    #menu > ul > li > a {
+      height: auto;
+      overflow: visible;
+      font-size: var(--aw-menu-font);
+      line-height: 1.5;
+      padding-inline: var(--aw-nav-pad);
+    }
+
+    #searchbars input:is([type='text'], [type='search']) {
+      box-sizing: border-box;
+      width: var(--aw-search);
+    }
+
+    #content :is(.thin > h2, .header > h2) {
+      text-align: center;
+      font-size: var(--aw-title);
+    }
+
+    /* Size the tracks once. The site's grid otherwise applies a second percentage
+       to each column, even when the child widths are set with !important. */
+    :is(
+        #content,
+        #content > .thin,
+        #content > .torrents_details,
+        #content > .torrents_details > .thin
+      ):has(> .sidebar):has(> .main_column) {
+      display: grid !important;
+      grid-template-columns: minmax(0, 1fr) var(--aw-side) !important;
+      grid-template-rows: auto !important;
+      gap: var(--aw-gap) !important;
+      align-items: start;
+
+      > :is(.sidebar, .main_column) {
+        box-sizing: border-box;
+        width: 100% !important;
+        min-width: 0;
+        max-width: none !important;
+        margin-inline: 0 !important;
+        grid-row: 2 !important;
+      }
+
+      > .sidebar {
+        grid-column: 2 !important;
+      }
+
+      > .main_column {
+        grid-column: 1 !important;
+      }
+
+      > :is(.header, h2) {
+        grid-column: 1 / -1 !important;
+        grid-row: 1 !important;
+      }
+    }
+
+    #content
+      :is(
+        .forum_index,
+        .forum_post,
+        .request_table,
+        .collage_table,
+        .search_form,
+        .filter_torrents,
+        .latest_topics,
+        #shoutbox
+      ) {
+      box-sizing: border-box;
+      width: 100%;
+      max-width: 100%;
+    }
+
+    /* Some detail layouts put a separate panel above the sidebar. */
+    #content > .torrents_details > .thin:has(> .box):has(> .sidebar):has(> .main_column) {
+      > .main_column {
+        grid-row: 2 / 4 !important;
+      }
+      > .box {
+        grid-area: 2 / 2 !important;
+        min-width: 0;
+      }
+      > .sidebar {
+        grid-row: 3 !important;
+      }
+    }
+
+    #userinfo,
+    #userinfo a {
+      font-size: var(--aw-info-font);
+    }
+    #searchbars input {
+      font-size: var(--aw-search-font);
+    }
+    #content #shouts {
+      height: var(--aw-shout);
+      overflow: auto;
+    }
+    #content .news_post .body {
+      font-size: var(--aw-news);
+    }
+    #content .search_form {
+      padding-block: var(--aw-filter);
+    }
+    #content :is(.forum_index, .request_table, .collage_table) td {
+      font-size: var(--aw-list);
+    }
+    #content :is(.forum_index, .forum_post, .request_table, .collage_table) td {
+      padding: var(--aw-cell);
+      line-height: var(--aw-leading);
+    }
+    #content :is(.browse_poster, .poster_wraper) {
+      width: var(--aw-thumb) !important;
+    }
+    #content .poster_wrap {
+      height: calc(var(--aw-thumb) * 1.5) !important;
+    }
+    #content .forum_post td.body {
+      font-size: var(--aw-post);
+      width: auto;
+    }
+
+    #content .filter_torrents :is(.box.pad .cat_list, .country_list) {
+      width: 100%;
+      left: auto;
+    }
+
+    #content #ant-userscript-gallery-container {
+      grid-template-columns: repeat(auto-fill, minmax(var(--aw-poster), 1fr));
+      gap: var(--aw-gallery-gap);
+    }
+
+    #content :is(.ant-userscript-gallery-group, .ant-userscript-gallery-image) {
+      width: var(--aw-poster);
+      max-width: 100%;
+    }
+
+    #content .ant-userscript-gallery-image {
+      height: auto;
+      max-height: none;
+    }
+
+    #content :is(.sidebar, .main_column) > .box,
+    #content .torrent_table {
+      box-sizing: border-box;
+      width: 100% !important;
+      max-width: 100%;
+    }
+
+    #content .sidebar #covers img:not(.details_seen_icon, .details_seen_wrapper *) {
+      display: block;
+      width: var(--aw-cover) !important;
+      max-width: 100% !important;
+      height: auto !important;
+    }
+
+    #content :is(.bbcode, .forum_post .body, .box .body) img {
+      max-width: min(100%, var(--aw-image));
+    }
+
+    #content .torrent_table > tbody > tr > td {
+      font-size: var(--aw-row);
+      line-height: var(--aw-leading);
+      padding: var(--aw-cell);
+    }
+
+    &:not([data-ant-wide='layout']) {
+      background-color: var(--aw-background);
+      color-scheme: dark;
+
+      body,
+      #wrapper,
+      #content {
+        background-color: var(--aw-background);
+        color: var(--aw-text);
+        font:
+          var(--aw-font) Tahoma,
+          Helvetica,
+          Geneva,
+          sans-serif;
+      }
+
+      body[class*='style_bg_'] {
+        background-image: none !important;
+      }
+
+      #header,
+      #searchbars,
+      #menu > ul > li {
+        background: transparent !important;
+      }
+
+      #menu > ul > li > a:hover {
+        background: var(--aw-panel);
+      }
+
+      #content :is(.forum_index, .forum_post, .request_table, .collage_table) {
+        background: var(--aw-panel);
+        color: var(--aw-text);
+      }
+
+      :is(#content, #menu, #userinfo, #footer) a:not(:hover) {
+        color: var(--aw-link);
+      }
+
+      :is(#content, #menu, #userinfo, #footer) a:is(:hover, :focus-visible) {
+        color: var(--aw-hover);
+        text-decoration: underline;
+      }
+
+      #menu > ul > li > a {
+        color: var(--aw-nav-color);
+        background-color: #0006;
+        border-radius: var(--aw-radius);
+      }
+
+      #content .box,
+      #content .torrent_table > tbody > tr {
+        background: var(--aw-panel);
+        color: var(--aw-text);
+      }
+
+      #content .box {
+        background-color: var(--aw-panel) !important;
+        border: var(--aw-border) solid var(--aw-edge);
+        margin-bottom: var(--aw-panel-gap);
+      }
+
+      #content :is(.head, .colhead, .colhead_dark),
+      #content .torrent_table > tbody > tr.colhead,
+      #content .torrent_table > thead > tr {
+        background: var(--aw-gradient) !important;
+        border-bottom: var(--aw-border) solid var(--aw-edge);
+        color: var(--aw-text);
+        padding: var(--aw-heading-pad);
+        font-weight: bold;
+      }
+
+      #content .box > .body {
+        padding: var(--aw-panel-pad);
+      }
+
+      #content .torrent_table > tbody > tr > td {
+        border-top: var(--aw-border) solid var(--aw-edge);
+      }
+
+      :is(#searchbars, #content)
+        :is(
+          input[type='text'],
+          input[type='search'],
+          select,
+          textarea,
+          button,
+          input[type='submit']
+        ) {
+        background-color: var(--aw-control);
+        border: var(--aw-border) solid var(--aw-edge);
+        border-radius: var(--aw-radius);
+        color: var(--aw-control-text);
+        padding: var(--aw-field-pad);
+      }
+    }
+  }
+}
+`;
+  GM_registerMenuCommand('Disable ANT widescreen', disable);
+  GM_registerMenuCommand('ANT widescreen settings', openControls);
+  GM_registerMenuCommand('Recover ANT profile stylesheet', () => {
+    const url = recoveryUrl();
+    if (url) window.open(url, '_blank', 'noopener');
+    else if (document.querySelector('#site_extstyle_tr #styleurl')) {
+      location.hash = 'ant-wide-recovery';
+      recoverProfile();
+    } else alert('Open your profile editor and choose this command again.');
+  });
+  function installMenu() {
+    const menu = document.querySelector('#nav_links > div');
+    if (menu && !menu.querySelector('#ant-wide-link')) {
+      const trigger = menu.parentElement.querySelector(':scope > a:not([href])');
+      if (trigger) trigger.tabIndex = 0;
+      const link = document.createElement('a');
+      link.id = 'ant-wide-link';
+      link.href = '#ant-wide-settings';
+      link.textContent = 'Widescreen settings';
+      link.onclick = (event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        openControls();
+      };
+      menu.append(link);
+    }
+  }
+  function refresh() {
+    recoverProfile();
+    if (location.hash === '#ant-wide-off') disable();
+    else {
+      restore();
+      if (location.hash === '#ant-wide-settings') openControls();
+    }
+  }
+  function ready() {
+    external = getComputedStyle(root).getPropertyValue('--aw-external').trim() === '2';
+    installMenu();
+    if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(key, (_key, _old, _value, remote) => {
+        if (remote) restore();
+      });
+    }
+    window.addEventListener('hashchange', refresh);
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) refresh();
+    });
+    matchMedia('(min-width: 1200px)').addEventListener('change', restore);
+    refresh();
+  }
+
+  // At document-start even <html> and <head> may not exist yet.
+  function start() {
+    root = document.documentElement;
+    if (!root || !document.head) return;
+    observer.disconnect();
+    if (document.readyState === 'loading') {
+      apply(read(), true);
+      document.addEventListener('DOMContentLoaded', ready, { once: true });
+    } else ready();
+  }
+  const observer = new MutationObserver(start);
+  observer.observe(document, { childList: true, subtree: true });
+  start();
+})();
