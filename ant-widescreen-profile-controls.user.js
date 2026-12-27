@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT Widescreen Profile Controls
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.0.2
+// @version      1.0.3
 // @description  Customize Anthelion layouts with real page previews and reversible local previews.
 // @author       Audionut
 // @match        https://anthelion.me/*
@@ -198,7 +198,7 @@
     ['text', 'Text', '#ffffff'],
     ['link', 'Links', '#c5c5c5'],
     ['hover', 'Hover', '#ffffff'],
-    ['edge', 'Borders', '#555555'],
+    ['edge', 'Borders', '#686e78'],
     ['heading', 'Heading gradient', '#171717'],
     ['heading-end', 'Gradient end', '#000000'],
     ['control', 'Form fields', '#212121'],
@@ -219,6 +219,7 @@
     ['info-font', 'User bar text', 13, 10, 22],
     ['side-limit', 'Sidebar cap (%)', 34, 20, 48, '%'],
     ['leading', 'Line height (%)', 143, 110, 220, '%'],
+    ['top-columns', 'Top 10 columns', 10, 2, 10, ''],
     ['gallery-gap', 'Gallery gap', 10, 0, 50],
     ['cover', 'Cover width (%)', 100, 40, 100, '%'],
     ['shout', 'Shoutbox height', 300, 120, 900],
@@ -237,14 +238,14 @@
     'Tables & images': 'row cell leading image poster gallery-gap cover thumb',
     'Theme colours':
       'background panel text link hover edge heading heading-end control control-text nav-color',
-    'Page elements': 'shout news post filter list'
+    'Page elements': 'shout news post filter list top-columns'
   };
   const specific = {
     home: 'news shout',
     browse: 'poster gallery-gap thumb filter row',
-    film: 'cover row image',
+    film: 'cover row image poster gallery-gap',
     bookmarks: 'poster gallery-gap thumb row',
-    top: 'row thumb cell',
+    top: 'top-columns gallery-gap row cell',
     artist: 'cover image row',
     collections: 'list filter cell',
     collage: 'poster gallery-gap image',
@@ -290,7 +291,7 @@
       .filter(([, , v]) => typeof v !== 'boolean')
       .map(
         ([name, , v, , , unit]) =>
-          `--aw-${name}:${settings[name]}${typeof v === 'number' ? unit || 'px' : ''};`
+          `--aw-${name}:${settings[name]}${typeof v === 'number' ? (unit ?? 'px') : ''};`
       )
       .join('');
     // Only the external file carries the installation marker before the media block.
@@ -1148,7 +1149,7 @@ a:focus-visible {
     --aw-text: #ffffff;
     --aw-link: #c5c5c5;
     --aw-hover: #ffffff;
-    --aw-edge: #555555;
+    --aw-edge: #686e78;
     --aw-heading: #171717;
     --aw-heading-end: #000000;
     --aw-control: #212121;
@@ -1169,6 +1170,7 @@ a:focus-visible {
     --aw-info-font: 13px;
     --aw-side-limit: 34%;
     --aw-leading: 143%;
+    --aw-top-columns: 10;
     --aw-gallery-gap: 10px;
     --aw-cover: 100%;
     --aw-shout: 300px;
@@ -1659,6 +1661,259 @@ a:focus-visible {
 #content .thin:has(.collage_table) .search_form {
   max-width: 100%;
   overflow-x: auto;
+}
+
+/* The rankings are delivered as five cells per row. Keep ordinary ranking
+   tables intact and let just the poster cells share a single grid. */
+#content table.top10table:has(td.top10main) {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+}
+#content .top10table > tbody:has(.top10main) {
+  display: grid;
+  grid-template-columns: repeat(var(--aw-top-columns, 5), minmax(0, 1fr));
+  grid-template-rows: none;
+  gap: var(--aw-gallery-gap, 8px);
+}
+#content .top10table > tbody > tr:has(> .top10main) {
+  display: contents;
+}
+#content .top10table:has(.top10main) > tbody > tr.colhead {
+  display: none;
+}
+#content .top10table > tbody > tr > td.top10main {
+  min-width: 0;
+  width: auto;
+  display: flex;
+  flex-direction: column;
+  overflow-wrap: anywhere;
+  padding: 0 !important;
+  box-sizing: border-box;
+  background: var(--aw-panel, #22262d);
+  border: var(--aw-rule);
+}
+#content .top10main :is(.top10posterwrapper, .top10titlewrapper, .top10title, .top10ratings) {
+  width: 100%;
+  max-width: none !important;
+  height: auto !important;
+  max-height: none !important;
+  box-sizing: border-box;
+  border: 0;
+  overflow: visible;
+  text-align: center;
+}
+#content .top10posterwrapper {
+  position: relative;
+}
+#content .top10posterwrapper > a {
+  display: block;
+}
+#content .top10posterwrapper img.top10poster {
+  display: block;
+  width: 100% !important;
+  height: auto !important;
+  max-width: none !important;
+  max-height: none !important;
+  aspect-ratio: 2/3;
+  object-fit: cover;
+}
+#content .top10_seen_wrapper {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+}
+#content .top10_seen_icon {
+  width: 24px;
+  max-width: 100%;
+}
+#content .top10main .top10titlewrapper {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  border-top: var(--aw-rule);
+}
+#content .top10main .top10title {
+  padding: 6px !important;
+}
+#content .top10main .top10tags {
+  font-size: 0.88em;
+  line-height: 1.35;
+}
+#content .top10main .top10ratings {
+  display: flex !important;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+  margin-top: auto;
+  padding: 6px;
+  border-top: var(--aw-rule);
+}
+#content .top10ratings .top10rating {
+  padding-left: 0 !important;
+}
+#content .top10ratings img {
+  width: 16px;
+  vertical-align: middle;
+}
+@media (max-width: 760px) {
+  #content .top10table > tbody:has(.top10main) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Keep the borders on the data cells, including cells spanning multiple releases. */
+#content {
+  --aw-rule: var(--aw-border, 1px) solid var(--aw-edge, #686e78);
+}
+#content
+  :is(
+    .torrent_table:not(.top10table),
+    .forum_index,
+    .forum_post,
+    .collage_table,
+    .request_table,
+    #request_top_contrib
+  ) {
+  border: var(--aw-rule);
+}
+#content
+  :is(
+    .torrent_table:not(.top10table),
+    .forum_index,
+    .forum_post,
+    .collage_table,
+    .request_table,
+    #request_top_contrib
+  )
+  > :is(thead, tbody, tfoot)
+  > tr
+  > :is(td, th) {
+  border: var(--aw-rule);
+}
+#content .torrent_table > tbody > tr:is(.group, .sortGroup) > td {
+  border-top: calc(2 * var(--aw-border, 1px)) solid var(--aw-edge, #686e78);
+  background-color: #ffffff0c;
+}
+#content .torrent_table > tbody > tr.sortGroup > td {
+  font-weight: bold;
+}
+#content :is(.forum_index, .torrent_table) .number_column {
+  text-align: center;
+}
+#content .forum_index tr > :is(td, th):nth-last-child(-n + 2) {
+  width: 7%;
+  text-align: center;
+}
+#content .forum_index tr > :is(td, th):nth-child(2) {
+  width: 23%;
+}
+#content .forum_index .last_poster {
+  float: right;
+  margin-inline-start: 10px;
+}
+#content .forum_index h4 {
+  margin: 6px 0;
+}
+#content .sidebar .box ol {
+  margin: 0;
+  padding: 6px 10px 6px 2.5em;
+}
+#content .sidebar .box li {
+  padding-block: 3px;
+}
+#content .sidebar .box li + li {
+  border-top: var(--aw-rule);
+}
+#content .sidebar .box .tags {
+  padding: var(--aw-panel-pad, 10px);
+}
+
+/* Keep empty icon columns compact instead of giving them a share of a release title. */
+#content
+  .thin:has(#coverart)
+  .torrent_table
+  > tbody
+  > tr:is(.colhead, .colhead_dark, .group)
+  > td:first-child:not([colspan]):not(.big_info):is(:empty, .small, :has(+ .big_info)) {
+  width: 1%;
+  white-space: nowrap;
+}
+#content .thin:has(#coverart) .torrent_table > tbody > tr > td.big_info {
+  width: auto;
+  white-space: normal;
+}
+#content .thin:has(#coverart) .torrent_table > tbody > tr > td:is(.number_column, .nobr, .sign) {
+  width: 1%;
+  white-space: nowrap;
+}
+#content .recommended-slider {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--aw-poster, 180px)), 1fr));
+  gap: var(--aw-gallery-gap, 8px);
+}
+#content .recommended-slider > div {
+  min-width: 0;
+  width: 100% !important;
+  position: relative;
+}
+#content .recommended-slider > div > a > img:not([class*='seen']) {
+  display: block;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
+  aspect-ratio: 2/3;
+  object-fit: cover;
+  box-sizing: border-box;
+  border: var(--aw-rule);
+}
+#content :is(.film_cast, .box_cast, .cast_body, .cast-body) table {
+  width: 100%;
+}
+#content :is(.film_cast, .box_cast, .cast_body, .cast-body) td {
+  border: var(--aw-rule);
+}
+
+#content .thin:has(.top10table) form .layout {
+  table-layout: fixed;
+  width: 100%;
+}
+#content .thin:has(.top10table) form .layout td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#content .thin:has(.top10table) form .layout input {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#content .film_cast table {
+  width: 100% !important;
+}
+#content .film_cast td:first-child {
+  width: 30%;
+  text-align: right;
+}
+#content #covers,
+#content .collage_images {
+  box-sizing: border-box;
+}
+#content .collage_images .collage_image > a > img,
+#content .ant-userscript-gallery-image {
+  border: var(--aw-rule);
+}
+
+/* A standard 25-film page fits five complete rows at the default poster size. */
+@media screen and (min-width: 1200px) {
+  #content #coverart .collage_images:has(> .collage_image:nth-child(25):last-child) {
+    grid-template-columns: repeat(
+      auto-fit,
+      minmax(
+        min(100%, max(var(--aw-poster, 184px), calc((100% - 4 * var(--aw-gallery-gap, 10px)) / 5))),
+        1fr
+      )
+    );
+  }
 }
 `;
   GM_registerMenuCommand('Disable ANT widescreen', disable);
