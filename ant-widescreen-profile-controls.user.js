@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT Widescreen Profile Controls
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.0.3
+// @version      1.0.4
 // @description  Customize Anthelion layouts with real page previews and reversible local previews.
 // @author       Audionut
 // @match        https://anthelion.me/*
@@ -39,15 +39,19 @@
       actions.length === 1 &&
       actions[0] === 'view' &&
       /^[1-9]\d*$/.test(new URLSearchParams(location.search).get('id'));
+    const wikiView =
+      location.pathname === '/wiki.php' &&
+      actions.length === 1 &&
+      ['article', 'view'].includes(actions[0]);
     const forumView =
       location.pathname === '/forums.php' &&
       actions.length === 1 &&
       ['viewforum', 'viewthread'].includes(actions[0]);
     return (
-      /^\/(?:index\.php|torrents\.php|bookmarks\.php|top10\.php|forums\.php|artist\.php|collages?\.php|requests\.php)?$/.test(
+      /^\/(?:index\.php|torrents\.php|bookmarks\.php|top10\.php|forums\.php|artist\.php|collages?\.php|requests\.php|wiki\.php)?$/.test(
         location.pathname
       ) &&
-      (!actions.length || forumView || requestView) &&
+      (!actions.length || forumView || requestView || wikiView) &&
       location.hash !== '#ant-wide-off'
     );
   }
@@ -158,6 +162,7 @@
     collage: 'Collage details',
     requests: 'Requests',
     request: 'Request details',
+    wiki: 'Wiki',
     forums: 'Forums',
     thread: 'Forum threads'
   };
@@ -171,6 +176,8 @@
           document.querySelector('.torrents_details')
           ? 'film'
           : 'browse';
+      case '/wiki.php':
+        return 'wiki';
       case '/forums.php':
         return query.get('action') === 'viewthread' ? 'thread' : 'forums';
       case '/bookmarks.php':
@@ -251,6 +258,7 @@
     collage: 'poster gallery-gap image',
     requests: 'list filter cell',
     request: 'cover list cell image post',
+    wiki: 'sidebar gap image',
     forums: 'list cell',
     thread: 'post image cell'
   };
@@ -342,6 +350,7 @@
     top: '/top10.php',
     collections: '/collages.php',
     requests: '/requests.php',
+    wiki: '/wiki.php',
     forums: '/forums.php'
   };
   const details = {
@@ -1194,6 +1203,7 @@ a:focus-visible {
               #collage,
               #collages,
               #requests,
+              #wiki,
               #forums
             )
         )
@@ -1809,6 +1819,80 @@ a:focus-visible {
 #content .forum_index tr > :is(td, th):nth-child(2) {
   width: 23%;
 }
+/* Leave the status cell itself available for Anthelion's tooltip and clicks. */
+#content
+  .forum_index
+  td:is(
+    .read,
+    .unread,
+    .read_sticky,
+    .unread_sticky,
+    .read_locked,
+    .unread_locked,
+    .read_locked_sticky,
+    .unread_locked_sticky
+  ) {
+  --aw-status: #9ba9b9;
+  position: relative;
+  width: 2rem;
+  min-width: 1.5rem;
+  text-align: center;
+  vertical-align: middle;
+  line-height: 0;
+}
+#content .forum_index td:is(.unread, .unread_sticky, .unread_locked, .unread_locked_sticky) {
+  --aw-status: #70ebcf;
+}
+#content
+  .forum_index
+  td:is(
+    .read,
+    .unread,
+    .read_sticky,
+    .unread_sticky,
+    .read_locked,
+    .unread_locked,
+    .read_locked_sticky,
+    .unread_locked_sticky
+  )::after {
+  content: '';
+  display: inline-block;
+  position: static;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--aw-status);
+  border-radius: 50%;
+  background: transparent;
+  vertical-align: middle;
+  pointer-events: none;
+}
+#content .forum_index td:is(.unread, .unread_locked, .unread_sticky, .unread_locked_sticky)::after {
+  background: var(--aw-status);
+}
+#content
+  .forum_index
+  td:is(.read_sticky, .unread_sticky, .read_locked_sticky, .unread_locked_sticky)::after {
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+#content
+  .forum_index
+  td:is(.read_locked, .unread_locked, .read_locked_sticky, .unread_locked_sticky)::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 1;
+  width: 6px;
+  height: 2px;
+  background: var(--aw-status);
+  pointer-events: none;
+}
+#content .forum_index td:is(.unread_locked, .unread_locked_sticky)::before {
+  background: #18242b;
+}
 #content .forum_index .last_poster {
   float: right;
   margin-inline-start: 10px;
@@ -1819,6 +1903,17 @@ a:focus-visible {
 #content .sidebar .box ol {
   margin: 0;
   padding: 6px 10px 6px 2.5em;
+}
+#content .thin:has(#coverart) .sidebar .box ol {
+  /* The site's inline padding leaves outside markers hanging over the panel edge. */
+  padding-inline-start: 3.25em !important;
+  box-sizing: border-box;
+  list-style: decimal outside;
+  text-align: start;
+}
+#content .thin:has(#coverart) .sidebar .box ol > li::marker {
+  font-variant-numeric: tabular-nums;
+  color: var(--aw-link, #b9d6ec);
 }
 #content .sidebar .box li {
   padding-block: 3px;
@@ -1913,6 +2008,57 @@ a:focus-visible {
         1fr
       )
     );
+  }
+}
+
+/* Wiki navigation is part of the base theme even below the widescreen breakpoint. */
+#wiki #content > .thin:has(> .main_column):has(> .sidebar) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 28%);
+  gap: 8px;
+  align-items: start;
+  > .header,
+  > h2 {
+    grid-column: 1 / -1;
+  }
+  > .main_column {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  > .sidebar {
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
+#wiki #content .sidebar :is(ul, ol) {
+  margin: 0;
+  padding: 8px 12px 8px 2em;
+}
+#wiki #content .sidebar .nobullet {
+  padding-inline-start: 12px;
+}
+#wiki #content .sidebar a {
+  overflow-wrap: anywhere;
+}
+#wiki #content .wiki_article {
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+#wiki #content .wiki_article img {
+  max-width: min(100%, var(--aw-image, 100%));
+  height: auto;
+}
+#wiki #content .wiki_article pre {
+  max-width: 100%;
+  overflow: auto;
+}
+@media screen and (max-width: 575px) {
+  #wiki #content > .thin:has(> .main_column):has(> .sidebar) {
+    grid-template-columns: minmax(0, 1fr);
+    > .sidebar {
+      grid-column: 1;
+      grid-row: 3;
+    }
   }
 }
 `;
