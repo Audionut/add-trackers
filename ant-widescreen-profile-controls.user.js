@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT Widescreen Profile Controls
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.0.4
+// @version      1.0.5
 // @description  Customize Anthelion layouts with real page previews and reversible local previews.
 // @author       Audionut
 // @match        https://anthelion.me/*
@@ -9,6 +9,8 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @noframes
 // @run-at       document-start
 // ==/UserScript==
@@ -197,6 +199,8 @@
   }
 
   const extra = [
+    ['showBackdrop', 'Show background image', false],
+    ['tileBackdrop', 'Tile image', false],
     ['dark', 'PTP colours', true],
     ['linked', 'Scale widths with layout', true],
     ['font', 'Body text', 15, 11, 24],
@@ -230,6 +234,7 @@
     ['gallery-gap', 'Gallery gap', 10, 0, 50],
     ['cover', 'Cover width (%)', 100, 40, 100, '%'],
     ['shout', 'Shoutbox height', 300, 120, 900],
+    ['avatar', 'Avatar size', 150, 48, 240],
     ['post', 'Post text', 15, 11, 28],
     ['filter', 'Filter spacing', 8, 0, 40],
     ['list', 'List text', 15, 11, 24],
@@ -239,13 +244,14 @@
   fields.push(...extra);
   const groups = {
     Layout: 'layout sidebar gap dark linked font title',
+    'Page background': 'showBackdrop tileBackdrop background',
     'Navigation & search': 'menu menu-font nav-gap nav-pad search search-font info-font',
     'Spacing & borders':
       'pad-x pad-y side-limit panel-pad panel-gap heading-pad radius border field-pad',
     'Tables & images': 'row cell leading image poster gallery-gap cover thumb',
     'Theme colours':
-      'background panel text link hover edge heading heading-end control control-text nav-color',
-    'Page elements': 'shout news post filter list top-columns'
+      'panel text link hover edge heading heading-end control control-text nav-color',
+    'Page elements': 'shout news avatar post filter list top-columns'
   };
   const specific = {
     home: 'news shout',
@@ -260,11 +266,166 @@
     request: 'cover list cell image post',
     wiki: 'sidebar gap image',
     forums: 'list cell',
-    thread: 'post image cell'
+    thread: 'avatar post image cell'
   };
+
+  // Store only validated image data. Source URLs can include private query strings.
+  const imageData = /^data:image\/(?:png|jpeg|gif|webp|avif|bmp|apng);base64,[a-z0-9+/]+=*$/i;
+  function downloadBackdrop(source) {
+    const url = new URL(source);
+    if (url.protocol !== 'https:' || url.username || url.password)
+      throw new Error('Use an HTTPS image URL.');
+    return new Promise((resolve, reject) => {
+      const fail = () => reject(new Error('Image download failed. Try choosing a file instead.'));
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: url.href,
+        anonymous: true,
+        responseType: 'blob',
+        timeout: 30000,
+        onerror: fail,
+        ontimeout: fail,
+        onabort: fail,
+        onload: (response) => {
+          if (response.status >= 200 && response.status < 300 && response.response)
+            resolve(response.response);
+          else fail();
+        }
+      });
+    });
+  }
+
+  async function encodeImage(source) {
+    let data = source;
+    if (typeof source !== 'string' || !imageData.test(source)) {
+      const blob = typeof source === 'string' ? await downloadBackdrop(source) : source;
+      data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+    }
+    if (!imageData.test(data)) throw new Error('Unsupported image format.');
+    const check = new Image();
+    check.src = data;
+    await check.decode();
+    return data;
+  }
+
+  // Compare the original header URL on every navigation before substituting any data.
+  async function cacheLogo(link) {
+    const original = link.style.backgroundImage;
+    const match = /^url\(["']?([^"']+?)["']?\)$/.exec(original);
+    if (!match) return;
+    const url = new URL(match[1], document.baseURI);
+    if (url.origin !== location.origin || !url.pathname.startsWith('/static/')) return;
+    const logoKey = 'ant_widescreen_logo_v1';
+    const cached = GM_getValue(logoKey, null);
+    let data = cached?.url === url.href ? cached.data : null;
+    if (typeof data !== 'string' || !imageData.test(data)) {
+      const response = await fetch(url.href, { mode: 'same-origin', redirect: 'error' });
+      if (!response.ok) return;
+      data = await encodeImage(await response.blob());
+      // A different userscript may have replaced the artwork while we waited.
+      if (!link.isConnected || link.style.backgroundImage !== original) return;
+      GM_setValue(logoKey, { url: url.href, data });
+    }
+    link.style.backgroundImage = `url("${data}")`;
+  }
+
+  function watchLogo() {
+    // Stop watching at DOM ready. Film artwork installed later is not a site logo.
+    const watcher = new MutationObserver(check);
+    function check() {
+      const link = document.querySelector('#header #logo a[style*="background-image"]');
+      if (!link && document.readyState === 'loading') return;
+      watcher.disconnect();
+      document.removeEventListener('DOMContentLoaded', check);
+      if (link)
+        cacheLogo(link).catch(() => {
+          // Keep the original URL on download, decoding or storage failure.
+        });
+    }
+    watcher.observe(root, { childList: true, subtree: true });
+    document.addEventListener('DOMContentLoaded', check);
+    check();
+  }
+
+  function backdropStyle(settings) {
+    if (!settings.backdrop || !settings.showBackdrop) return '';
+    const size = settings.tileBackdrop ? 'auto' : 'cover';
+    const repeat = settings.tileBackdrop ? 'repeat' : 'no-repeat';
+    return `@media screen and (min-width:1200px){
+      html[data-ant-wide] {
+        background-image:url("${settings.backdrop}") !important;
+        background-size:${size} !important;
+        background-repeat:${repeat} !important;
+        background-position:center top !important;
+        background-attachment:fixed !important;
+      }
+      html[data-ant-wide] :is(body,#wrapper,#content) {
+        background:transparent !important;
+      }
+    }`;
+  }
+
+  const builtins = ['carbon', 'constellation', 'space', 'haze', 'blue-space'];
+  const loadingImages = new Map();
+  const paints = new WeakMap();
+  function paint(target, settings, includeLayout = true) {
+    const token = {};
+    paints.set(target, token);
+    const doc = target.ownerDocument;
+    const name =
+      settings.showBackdrop &&
+      !settings.backdrop &&
+      (settings.builtin === 'profile'
+        ? builtins.find((id) => doc.body?.classList.contains('style_bg_' + id))
+        : settings.builtin);
+    if (!name || !doc.defaultView?.matchMedia('(min-width: 1200px)').matches) {
+      target.textContent = sheet(settings, includeLayout);
+      return;
+    }
+    const cacheKey = 'ant_widescreen_image_' + name;
+    const cached = GM_getValue(cacheKey, '');
+    if (typeof cached === 'string' && imageData.test(cached)) {
+      target.textContent = sheet({ ...settings, backdrop: cached }, includeLayout);
+      return;
+    }
+    target.textContent = sheet(settings, includeLayout);
+    if (!loadingImages.has(name)) {
+      const file = name + (name === 'haze' ? '.png' : '.jpg');
+      const url = new URL('/static/styles/ambiance/images/' + file, location.origin);
+      loadingImages.set(
+        name,
+        encodeImage(url.href).finally(() => loadingImages.delete(name))
+      );
+    }
+    loadingImages
+      .get(name)
+      .then((data) => {
+        if (paints.get(target) !== token || !target.isConnected || !doc.defaultView) return;
+        target.textContent = sheet({ ...settings, backdrop: data }, includeLayout);
+        if (
+          doc.defaultView
+            .getComputedStyle(doc.documentElement)
+            .backgroundImage.includes('data:image/')
+        )
+          GM_setValue(cacheKey, data);
+      })
+      .catch(() => {
+        /* Leave the configured colour in place if the image cannot load. */
+      });
+  }
 
   function sanitize(input, partial = false) {
     const result = {};
+    if (['', 'profile', ...builtins].includes(input?.builtin)) result.builtin = input.builtin;
+    else if (!partial) result.builtin = '';
+    const data = input?.backdrop;
+    if (typeof data === 'string' && (data === '' || imageData.test(data))) result.backdrop = data;
+    else if (!partial) result.backdrop = '';
     for (const [name, , initial, min, max] of fields) {
       const value = input?.[name];
       const valid =
@@ -303,10 +464,53 @@
       )
       .join('');
     // Only the external file carries the installation marker before the media block.
-    return `html[data-ant-wide]{${vars}}\n${includeLayout ? css.slice(css.indexOf('@media')) : ''}`;
+    return `html[data-ant-wide]{${vars}}\n${includeLayout ? css.slice(css.indexOf('@media')) : ''}${backdropStyle(settings)}`;
   }
 
+  // Keep the original links and controls intact so site handlers continue to work.
+  function formatBrowse(doc) {
+    const undo = [];
+    for (const info of doc.querySelectorAll(
+      '#torrent_table tr.group > td.big_info > .group_info'
+    )) {
+      const cell = info.parentElement;
+      if (cell.colSpan === 3 && cell.closest('tr').querySelector('.poster_wraper')) {
+        // Match the two columns spanned by the release name below this row.
+        const files = doc.createElement('td');
+        files.className = 'aw-files-placeholder';
+        cell.colSpan = 2;
+        cell.after(files);
+        undo.push(() => {
+          files.remove();
+          cell.colSpan = 3;
+        });
+      }
+      const title = info.querySelector('a[data-summary]');
+      const text = title?.dataset.summary.trim();
+      if (!text || info.querySelector('.aw-summary')) continue;
+      const summary = doc.createElement('div');
+      summary.className = 'aw-summary';
+      summary.textContent = text;
+      info.insertBefore(summary, info.querySelector(':scope > .tags, :scope > .browse_rating'));
+      undo.push(() => summary.remove());
+      const poster = cell.closest('tr').querySelector('.browse_poster');
+      for (const node of [title, poster]) {
+        if (!node) continue;
+        for (const name of ['onmouseover', 'onmouseleave']) {
+          const handler = node.getAttribute(name);
+          if (!/\b(?:un)?getCover\s*\(/i.test(handler)) continue;
+          node.removeAttribute(name);
+          undo.push(() => node.setAttribute(name, handler));
+        }
+      }
+    }
+    return () => undo.forEach((revert) => revert());
+  }
+
+  let restoreBrowse;
   function clear() {
+    restoreBrowse?.();
+    restoreBrowse = null;
     root.toggleAttribute('data-ant-wide-off', true);
     root.removeAttribute('data-ant-wide');
     style.remove();
@@ -319,10 +523,13 @@
     clear();
     if (config.enabled === false || !(early ? supportedRoute() : supported())) return;
     root.removeAttribute('data-ant-wide-off');
+    if (!early && (external || config.enabled === true) && pageType() === 'browse') {
+      restoreBrowse = formatBrowse(document);
+    }
     // No local preference yet. Let an installed stylesheet run with its defaults.
     if (config.enabled !== true) return;
     const settings = resolved(config, pageType());
-    style.textContent = sheet(settings, !external);
+    paint(style, settings, !external);
     document.head.append(style);
     root.dataset.antWide = settings.dark ? 'dark' : 'layout';
   }
@@ -410,7 +617,7 @@
     function update() {
       if (!liveStyle) return;
       const settings = resolved(draft, selected);
-      liveStyle.textContent = sheet(settings);
+      paint(liveStyle, settings);
       frame.contentDocument.documentElement.dataset.antWide = settings.dark ? 'dark' : 'layout';
     }
 
@@ -460,6 +667,7 @@
           doc.head.append(doc.importNode(node, true));
         doc.documentElement.className = copy.documentElement.className;
         doc.body.replaceWith(doc.importNode(copy.body, true));
+        if (selected === 'browse') formatBrowse(doc);
         doc.body.inert = true;
         liveStyle = doc.createElement('style');
         doc.head.append(liveStyle);
@@ -554,6 +762,9 @@
     label{margin:10px 0;flex-wrap:nowrap}label span{flex:1}input[type=number]{width:85px}input[type=color]{padding:2px;width:85px;height:32px}
     input[type=checkbox]{width:20px;height:20px;accent-color:#86e3ce}label button{padding:4px 7px}
     details{border-top:1px solid #36404e;padding:12px 0}summary{font-weight:600}
+    .backdrop input{display:block;width:100%;margin:8px 0}
+    .backdrop button{margin-bottom:6px}
+    .backdrop p{font-size:13px}
     .toolbar{margin-bottom:14px}#stage{overflow:hidden;border-radius:8px}iframe{border:0;transform-origin:top left;background:#111;display:block}
     dialog.trial{inset:auto 12px 12px auto;width:auto;height:auto;border:1px solid #86e3ce;border-radius:8px}
     .trial main,.trial header,.trial #trial,.trial #defaults,.trial #save{display:none}
@@ -602,7 +813,80 @@
       preview.select(example);
       fit();
     }
+    let pendingImage = 0;
+    function backdropControls(block, target, values) {
+      const box = document.createElement('div');
+      box.className = 'backdrop';
+      box.innerHTML = `
+        <label>Anthelion<select id="builtin"><option value="">None</option><option value="profile">Profile selection</option>
+          ${builtins.map((name) => `<option value="${name}">${name}</option>`).join('')}</select></label>
+        <p>Choose an image or load an HTTPS URL. Only the image is saved locally.</p>
+        <input id="imageFile" aria-label="Background image file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif,image/bmp,image/apng">
+        <input id="imageUrl" type="url" placeholder="https://…" aria-label="Background image URL">
+        <button id="imageLoad">Load image</button>
+        <button id="imageClear">Remove</button>
+        ${scope ? '<button id="imageReset">Inherit main image</button>' : ''}
+        <p id="imageStatus" role="status"></p>`;
+      block.append(box);
+      const file = box.querySelector('#imageFile'),
+        url = box.querySelector('#imageUrl');
+      const builtin = box.querySelector('#builtin');
+      builtin.value = values.backdrop ? '' : values.builtin;
+      builtin.onchange = () => {
+        target.builtin = builtin.value;
+        target.backdrop = '';
+        target.showBackdrop = !!builtin.value;
+        render();
+      };
+      const message = box.querySelector('#imageStatus');
+      message.textContent = values.backdrop
+        ? scope && !Object.hasOwn(target, 'backdrop')
+          ? 'Using main image'
+          : 'Image ready'
+        : values.builtin
+          ? 'Anthelion background selected'
+          : 'No image';
+      async function importImage(source) {
+        if (!source) return;
+        const ticket = ++pendingImage;
+        message.textContent = 'Loading image…';
+        $('#trial').disabled = $('#save').disabled = true;
+        try {
+          const data = await encodeImage(source);
+          if (ticket !== pendingImage || !box.isConnected) return;
+          target.builtin = '';
+          target.backdrop = data;
+          target.showBackdrop = true;
+          render();
+        } catch (error) {
+          if (ticket === pendingImage && box.isConnected)
+            message.textContent =
+              'Could not load this image. Choose a valid image file or HTTPS URL.';
+        } finally {
+          if (ticket === pendingImage) $('#trial').disabled = $('#save').disabled = false;
+        }
+      }
+      file.onchange = () => importImage(file.files[0]);
+      box.querySelector('#imageLoad').onclick = () => importImage(url.value.trim());
+      box.querySelector('#imageClear').onclick = () => {
+        target.backdrop = '';
+        target.builtin = '';
+        target.showBackdrop = false;
+        render();
+      };
+      if (scope)
+        box.querySelector('#imageReset').onclick = () => {
+          delete target.builtin;
+          delete target.backdrop;
+          delete target.showBackdrop;
+          delete target.tileBackdrop;
+          render();
+        };
+    }
+
     function render() {
+      pendingImage++;
+      $('#trial').disabled = $('#save').disabled = false;
       const expanded = [...section.querySelectorAll('details[open] summary')].map(
         (node) => node.textContent
       );
@@ -677,6 +961,7 @@
         const block = document.createElement('details');
         block.open = title === 'Layout' || expanded.includes(title);
         block.innerHTML = `<summary>${title}</summary>`;
+        if (title === 'Page background') backdropControls(block, target, values);
         for (const name of keys) add(block, name);
         section.append(block);
       }
@@ -719,13 +1004,22 @@
       keep.disabled = false;
       timer = setTimeout(restore, 30000);
     };
+    function saveDraft(enabled) {
+      try {
+        GM_setValue(key, { ...draft, enabled });
+        return true;
+      } catch {
+        restore();
+        status.textContent = 'Could not save settings. Try a smaller background image.';
+        return false;
+      }
+    }
     keep.onclick = () => {
       if (keep.disabled || !supported()) return;
-      GM_setValue(key, { ...draft, enabled: true });
-      dialog.close();
+      if (saveDraft(true)) dialog.close();
     };
     $('#save').onclick = () => {
-      GM_setValue(key, { ...draft, enabled: false });
+      if (!saveDraft(false)) return;
       restore();
       status.textContent = 'Saved · widescreen disabled';
     };
@@ -835,7 +1129,14 @@ a:focus-visible {
   letter-spacing: 0.08em;
   color: #eee;
 }
-#header #logo a:empty::before {
+#header #logo a[style*='background-image'][style*='url('] {
+  width: min(230px, 70vw);
+  height: 60px;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: contain;
+}
+#header #logo a:empty:not([style*='background-image'][style*='url('])::before {
   content: 'ANTHELION';
 }
 #header #userinfo {
@@ -1183,6 +1484,7 @@ a:focus-visible {
     --aw-gallery-gap: 10px;
     --aw-cover: 100%;
     --aw-shout: 300px;
+    --aw-avatar: 150px;
     --aw-post: 15px;
     --aw-filter: 8px;
     --aw-list: 15px;
@@ -2061,6 +2363,61 @@ a:focus-visible {
     }
   }
 }
+
+/* Each post is a separate table. Size its columns independently of the message. */
+#content table.forum_post:has(> colgroup > .col_avatar) {
+  --avatar-size: min(var(--aw-avatar, 150px), 18vw);
+  width: 100%;
+  table-layout: fixed;
+  box-sizing: border-box;
+}
+#content .forum_post > colgroup > .col_avatar {
+  width: calc(var(--avatar-size) + 18px);
+}
+#content .forum_post > colgroup > .col_post_body {
+  width: auto;
+}
+#content table.forum_post:has(> colgroup > .col_avatar) > tbody > tr > td.avatar {
+  padding: 8px;
+  vertical-align: top;
+  text-align: center;
+}
+#content .forum_post:has(> colgroup > .col_avatar) td.avatar img {
+  display: block;
+  box-sizing: border-box;
+  width: var(--avatar-size) !important;
+  height: var(--avatar-size) !important;
+  max-height: none !important;
+  padding: 0 !important;
+  margin: 0 auto;
+  object-fit: contain;
+  object-position: center;
+}
+#content .forum_post > tbody > tr > td.body {
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+#content .forum_post td.body pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+#content #torrent_table .aw-summary {
+  margin: 0.3em 0;
+  font-size: 0.93em;
+  line-height: 1.4;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+#content #torrent_table .group_info > .add_bookmark,
+#content #torrent_table > tbody > tr.group_torrent > td:first-child > .brackets {
+  float: right;
+  margin-inline-start: 1em;
+  white-space: nowrap;
+}
+#content #torrent_table .aw-files-placeholder {
+  padding: 0;
+}
 `;
   GM_registerMenuCommand('Disable ANT widescreen', disable);
   GM_registerMenuCommand('ANT widescreen settings', openControls);
@@ -2125,6 +2482,7 @@ a:focus-visible {
     root = document.documentElement;
     if (!root || !document.head) return;
     observer.disconnect();
+    watchLogo();
     if (document.readyState === 'loading') {
       apply(read(), true);
       document.addEventListener('DOMContentLoaded', ready, { once: true });

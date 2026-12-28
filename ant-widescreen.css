@@ -81,7 +81,14 @@ a:focus-visible {
   letter-spacing: 0.08em;
   color: #eee;
 }
-#header #logo a:empty::before {
+#header #logo a[style*='background-image'][style*='url('] {
+  width: min(230px, 70vw);
+  height: 60px;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: contain;
+}
+#header #logo a:empty:not([style*='background-image'][style*='url('])::before {
   content: 'ANTHELION';
 }
 #header #userinfo {
@@ -429,6 +436,7 @@ a:focus-visible {
     --aw-gallery-gap: 10px;
     --aw-cover: 100%;
     --aw-shout: 300px;
+    --aw-avatar: 150px;
     --aw-post: 15px;
     --aw-filter: 8px;
     --aw-list: 15px;
@@ -1306,4 +1314,59 @@ a:focus-visible {
       grid-row: 3;
     }
   }
+}
+
+/* Each post is a separate table. Size its columns independently of the message. */
+#content table.forum_post:has(> colgroup > .col_avatar) {
+  --avatar-size: min(var(--aw-avatar, 150px), 18vw);
+  width: 100%;
+  table-layout: fixed;
+  box-sizing: border-box;
+}
+#content .forum_post > colgroup > .col_avatar {
+  width: calc(var(--avatar-size) + 18px);
+}
+#content .forum_post > colgroup > .col_post_body {
+  width: auto;
+}
+#content table.forum_post:has(> colgroup > .col_avatar) > tbody > tr > td.avatar {
+  padding: 8px;
+  vertical-align: top;
+  text-align: center;
+}
+#content .forum_post:has(> colgroup > .col_avatar) td.avatar img {
+  display: block;
+  box-sizing: border-box;
+  width: var(--avatar-size) !important;
+  height: var(--avatar-size) !important;
+  max-height: none !important;
+  padding: 0 !important;
+  margin: 0 auto;
+  object-fit: contain;
+  object-position: center;
+}
+#content .forum_post > tbody > tr > td.body {
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+#content .forum_post td.body pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+#content #torrent_table .aw-summary {
+  margin: 0.3em 0;
+  font-size: 0.93em;
+  line-height: 1.4;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+#content #torrent_table .group_info > .add_bookmark,
+#content #torrent_table > tbody > tr.group_torrent > td:first-child > .brackets {
+  float: right;
+  margin-inline-start: 1em;
+  white-space: nowrap;
+}
+#content #torrent_table .aw-files-placeholder {
+  padding: 0;
 }
