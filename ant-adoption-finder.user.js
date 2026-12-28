@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT - Adoption cross-seed finder
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.2.9
+// @version      0.3.0
 // @description  Scan and filter ANT adoption torrents, then find filename and file-list matches on other trackers.
 // @author       Audionut with additions from Surferosa
 // @match        https://anthelion.me/torrents.php?type=adoption*
@@ -1510,6 +1510,9 @@
   const qui_ADD_POLL_INTERVAL_MS = 5000;
   const qui_ADD_MAX_POLL_INTERVAL_MS = 60000;
   const qui_ANT_FOLLOW_UP_POLL_INTERVAL_MS = 10000;
+  const qui_ANT_RECHECK_POLL_INTERVAL_MS = 2000;
+  const qui_ANT_RECHECK_START_TIMEOUT_MS = 2 * 60 * 1000;
+  const qui_ANT_RECHECK_TIMEOUT_MS = 2 * 60 * 60 * 1000;
   const qui_PENDING_STATES = new Set(['checkingresumedata', 'queuedup']);
   const refreshedRowKeys = new Set();
   const iconDataUrlPromises = new Map();
@@ -2594,6 +2597,7 @@
         groupId,
         filename,
         antMetadata: job.antMetadata || null,
+        antHash: String(job.antVerifiedHash || ''),
         createdAt,
         expiresAt: createdAt + ADOPTION_READY_TOKEN_TTL_MS
       })
@@ -2927,6 +2931,8 @@
   function isMatchingSeedingAntquiItem(item, readyMarker) {
     return (
       Boolean(readyMarker?.filename) &&
+      Boolean(readyMarker.antHash) &&
+      item?.hash === readyMarker.antHash &&
       isAntquiItem(item) &&
       quiItemMatchesAntMetadata(item, readyMarker.filename, readyMarker.antMetadata) &&
       isquiItemReadyForAdoption(item)
@@ -2960,7 +2966,7 @@
     return findVerifiedAntquiItem(
       items,
       readyMarker?.filename,
-      isquiItemReadyForAdoption,
+      (item) => item.hash === readyMarker?.antHash && isquiItemReadyForAdoption(item),
       shouldContinue,
       readyMarker?.antMetadata
     );
@@ -3222,10 +3228,12 @@
   async function pollAdoptionReadyForqui(readyMarker, notice, startedAt, deadlineAt) {
     const manualResult = await finishAdoptionReadyForManualMode(readyMarker, notice);
     if (manualResult) return manualResult;
-    if (!readyMarker?.filename) {
+    if (!readyMarker?.filename || !readyMarker.antHash) {
       const result = {
         state: 'not-triggered',
-        message: 'Auto-adoption skipped: no valid completion marker or ANT filename.'
+        message: readyMarker?.filename
+          ? 'Auto-adoption skipped: the ANT torrent recheck was not verified at 100%; use the adoption control below.'
+          : 'Auto-adoption skipped: no valid completion marker or ANT filename.'
       };
       updateAdoptionReadyNotice(notice, result);
       if (readyMarker?.token) await finishAdoptionReadyPageHandling(readyMarker.token);
@@ -5331,21 +5339,13 @@
     return value;
   }
 
-  async function requestAntPage(url, pageDescription) {
+  async function fetchAntSession(url, pageDescription) {
     const pageWindow = typeof unsafeWindow === 'undefined' ? globalThis : unsafeWindow;
-    debugLog('ANT page request', { url });
     const response = await pageWindow.fetch(url, {
       mode: 'same-origin',
       credentials: 'same-origin',
       cache: 'no-store',
       signal: pageWindow.AbortSignal.timeout(30000)
-    });
-    const html = await response.text();
-    debugLog('ANT page response', {
-      url,
-      finalUrl: response.url,
-      status: response.status,
-      responseLength: html.length
     });
     if (!response.ok) {
       const advice = [401, 403].includes(response.status)
@@ -5353,6 +5353,19 @@
         : '';
       throw new Error(`${pageDescription} returned HTTP ${response.status}.${advice}`);
     }
+    return response;
+  }
+
+  async function requestAntPage(url, pageDescription) {
+    debugLog('ANT page request', { url });
+    const response = await fetchAntSession(url, pageDescription);
+    const html = await response.text();
+    debugLog('ANT page response', {
+      url,
+      finalUrl: response.url,
+      status: response.status,
+      responseLength: html.length
+    });
     return html;
   }
 
@@ -6577,7 +6590,7 @@
       const url = buildProxySearchUrl(baseUrl, config, searchTerm);
       attempted.push(url);
       try {
-        const response = await gmRequest({ method: 'GET', url });
+        const response = await gmRequest({ method: 'GET', url, nocache: true });
         if (!shouldContinue()) return [];
         if (response.status >= 200 && response.status < 300) {
           const results = validatequiTorrentResults(parsequiResults(response.responseText));
@@ -6638,14 +6651,14 @@
     throw new Error(`qui file lookup failed (${attempted.map(redactDebugUrl).join(' | ')})`);
   }
 
-  async function postToqui(config, urls, shouldContinue = () => true) {
+  async function postToqui(config, source, shouldContinue = () => true) {
     const candidateUrls = buildProxyAddCandidateUrls(config.baseUrl, config.token);
     if (candidateUrls.length === 0) {
       throw new Error('Missing qui base URL or token.');
     }
 
     debugLog('qui add start', {
-      urls,
+      urls: Array.isArray(source) ? source : [],
       baseUrl: config.baseUrl,
       hasToken: Boolean(config.token),
       savePath: config.savePath,
@@ -6656,14 +6669,16 @@
       candidateUrls
     });
     const formData = new FormData();
-    formData.append('urls', urls.join('\n'));
+    if (Array.isArray(source)) formData.append('urls', source.join('\n'));
+    else formData.append('torrents', source, 'ant.torrent');
     if (config.savePath) formData.append('savepath', config.savePath);
     if (config.categories) formData.append('category', splitCsv(config.categories).join(','));
     if (config.tags) formData.append('tags', splitCsv(config.tags).join(','));
     if (config.instanceId) formData.append('instance_id', config.instanceId);
     if (config.skipRecheck) formData.append('skip_checking', 'true');
-    formData.append('paused', 'false');
-    formData.append('stopped', 'false');
+    // qBittorrent 4.x reads paused; 5.x reads stopped.
+    formData.append('paused', String(Boolean(config.stopped)));
+    formData.append('stopped', String(Boolean(config.stopped)));
 
     const attempted = [];
     for (const url of candidateUrls) {
@@ -6691,6 +6706,139 @@
     }
 
     throw new Error(`qui add failed (${attempted.map(redactDebugUrl).join(' | ')})`);
+  }
+
+  function buildquiTorrentsUrl(config, endpoint) {
+    const [searchUrl] = buildProxySearchCandidateUrls(config.baseUrl, config.token);
+    if (!searchUrl) throw new Error('Missing qui base URL or token.');
+    return searchUrl.replace(/\/search$/i, `/${endpoint}`);
+  }
+
+  // Resolves false, without sending further requests, once shouldContinue() turns false.
+  async function postquiTorrentAction(config, hash, shouldContinue, ...endpoints) {
+    for (const endpoint of endpoints) {
+      if (!shouldContinue()) return false;
+      const data = new FormData();
+      data.append('hashes', hash);
+      const url = buildquiTorrentsUrl(config, endpoint);
+      const response = await gmRequest({ method: 'POST', url, data });
+      if (response.status >= 200 && response.status < 300) return shouldContinue();
+      // 404 means the other qBittorrent generation's verb (stop/start vs pause/resume).
+      if (response.status !== 404 || endpoint === endpoints.at(-1)) {
+        throw new Error(`qui ${endpoint} failed with ${response.status}`);
+      }
+    }
+  }
+
+  async function queryquiTorrent(config, hash) {
+    const url = `${buildquiTorrentsUrl(config, 'info')}?hashes=${encodeURIComponent(hash)}`;
+    const response = await gmRequest({ method: 'GET', url, nocache: true });
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`qui torrent lookup failed with ${response.status}`);
+    }
+    return (
+      parsequiResults(response.responseText)
+        .map(normalizequiItem)
+        .find((item) => item.hash === hash) || null
+    );
+  }
+
+  // ponytail: v1 info hash only; a v2-only torrent never appears in qui and the recheck times out.
+  async function getTorrentInfoHash(bytes) {
+    const invalid = () => {
+      throw new Error('Invalid ANT torrent file.');
+    };
+    const decode = (start, end) => new TextDecoder().decode(bytes.subarray(start, end));
+    const stringEnd = (index) => {
+      const colon = bytes.indexOf(0x3a, index);
+      const length = decode(index, colon);
+      if (colon < 0 || !/^\d+$/.test(length)) invalid();
+      const end = colon + 1 + Number(length);
+      return end > bytes.length ? invalid() : end;
+    };
+    const valueEnd = (index) => {
+      if (bytes[index] === 0x69) {
+        const end = bytes.indexOf(0x65, index);
+        return end < 0 ? invalid() : end + 1;
+      }
+      if (bytes[index] !== 0x64 && bytes[index] !== 0x6c) return stringEnd(index);
+      let next = index + 1;
+      while (bytes[next] !== 0x65) {
+        if (next >= bytes.length) invalid();
+        next = valueEnd(next);
+      }
+      return next + 1;
+    };
+    if (bytes[0] !== 0x64) invalid();
+    for (let index = 1; index < bytes.length && bytes[index] !== 0x65;) {
+      const keyEnd = stringEnd(index);
+      const end = valueEnd(keyEnd);
+      if (bytes[keyEnd] === 0x64 && decode(index, keyEnd) === '4:info') {
+        const digest = await crypto.subtle.digest('SHA-1', bytes.subarray(keyEnd, end));
+        return Array.from(new Uint8Array(digest), (byte) =>
+          byte.toString(16).padStart(2, '0')
+        ).join('');
+      }
+      index = end;
+    }
+    return invalid();
+  }
+
+  async function fetchAntTorrent(url) {
+    const response = await fetchAntSession(url, 'ANT torrent download');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const hash = await getTorrentInfoHash(bytes);
+    return { hash, file: new Blob([bytes], { type: 'application/x-bittorrent' }) };
+  }
+
+  // Resolves true only after this exact torrent was seen checking (or below 100%) after the
+  // recheck request and then stopped at 100%. Never starts it on any other outcome.
+  async function recheckAntquiTorrent(config, hash, shouldContinue) {
+    const startedAt = Date.now();
+    let recheckedAt = 0;
+    let sawChecking = false;
+    let sawIncomplete = false;
+    while (shouldContinue()) {
+      await sleep(qui_ANT_RECHECK_POLL_INTERVAL_MS);
+      if (!shouldContinue()) break;
+      const item = await queryquiTorrent(config, hash);
+      if (!shouldContinue()) break;
+      // Deadlines are checked before any new evidence, so a late (e.g. resumed-tab) response can't act.
+      if (!recheckedAt) {
+        if (Date.now() - startedAt > qui_ANT_RECHECK_START_TIMEOUT_MS) {
+          throw new Error('ANT torrent did not appear in qui.');
+        }
+        if (!item) continue;
+        if (!(await postquiTorrentAction(config, hash, shouldContinue, 'stop', 'pause'))) break;
+        // Timed from the recheck request, so a slow POST response counts against both deadlines.
+        recheckedAt = Date.now();
+        if (!(await postquiTorrentAction(config, hash, shouldContinue, 'recheck'))) break;
+        continue;
+      }
+      const elapsedMs = Date.now() - recheckedAt;
+      if (elapsedMs > qui_ANT_RECHECK_TIMEOUT_MS) {
+        throw new Error('Timed out waiting for the ANT recheck; the torrent was left stopped.');
+      }
+      if (!sawChecking && !sawIncomplete && elapsedMs > qui_ANT_RECHECK_START_TIMEOUT_MS) {
+        // ponytail: qui serves a ~2s-old snapshot, so a check faster than that is missed and fails closed.
+        throw new Error('ANT recheck was not observed; the torrent was left stopped.');
+      }
+      if (!item) throw new Error('ANT torrent disappeared from qui during recheck.');
+      const state = normalizeTorrentState(item.state);
+      const stopped = /^(?:paused|stopped)(?:up|dl)$/.test(state);
+      if (state === 'error' || state === 'missingfiles') {
+        throw new Error(`ANT recheck failed: ${item.state}`);
+      }
+      if (state.startsWith('checking')) {
+        sawChecking = true;
+      } else if ((toPercent(item.progress) ?? 0) < 100) {
+        if (sawChecking && stopped) throw new Error('ANT recheck finished below 100%.');
+        sawIncomplete = true;
+      } else if (stopped && (sawChecking || sawIncomplete)) {
+        return postquiTorrentAction(config, hash, shouldContinue, 'start', 'resume');
+      }
+    }
+    return false;
   }
 
   function normalizequiItem(item) {
@@ -6848,6 +6996,10 @@
   async function searchquiJobCandidates(job) {
     const config = getquiConfig();
     if (!config.baseUrl || !config.token) return [];
+    if (job.hash) {
+      const item = await queryquiTorrent(config, job.hash);
+      return item ? [item] : [];
+    }
 
     const terms = [
       job.title,
@@ -6881,9 +7033,8 @@
     return Math.max(0, Math.min(100, numeric));
   }
 
-  function formatPercent(value) {
-    const percent = toPercent(value);
-    if (percent === null) return '-';
+  function formatPercent(percent) {
+    if (!Number.isFinite(percent)) return '-';
     return `${percent.toFixed(1)}%`;
   }
 
@@ -6902,8 +7053,7 @@
   function isquiAddJobPending(job) {
     if (!job || job.error) return false;
     if (isPendingTorrentState(job.state)) return true;
-    const percent = toPercent(job.progress);
-    return percent === null || percent < 100;
+    return !Number.isFinite(job.progress) || job.progress < 100;
   }
 
   function shouldPollquiAddJob(job) {
@@ -6942,6 +7092,15 @@
       .some((candidate) => candidate === target);
   }
 
+  function isNewquiAddCandidate(item, job, hostMatched) {
+    if (job.hash || !item.hash || !(job.submittedAtSec > 0) || !(item.addedOn > 0)) return false;
+    if (job.previousHashes?.has(item.hash)) return false;
+    if (item.addedOn >= job.submittedAtSec) return true;
+    // qBittorrent and the browser can disagree by a few seconds. Only accept
+    // an earlier timestamp with a tracker match and a pre-add snapshot covering it.
+    return hostMatched && item.addedOn >= job.snapshotFloor;
+  }
+
   function findBestquiAddJobMatch(items, job) {
     const candidates = (Array.isArray(items) ? items : []).map((item) => {
       const hashMatched = !!job.hash && !!item.hash && item.hash === job.hash;
@@ -6956,10 +7115,7 @@
         !!job.savePath &&
         !!item.savePath &&
         normalizeText(item.savePath) === normalizeText(job.savePath);
-      const afterSubmit =
-        Number(job.submittedAtSec) > 0 &&
-        Number(item.addedOn) > 0 &&
-        Number(item.addedOn) >= Number(job.submittedAtSec);
+      const afterSubmit = isNewquiAddCandidate(item, job, hostMatched);
       const score =
         (hashMatched ? 20 : 0) +
         (filenameMatched ? 8 : 0) +
@@ -7002,17 +7158,15 @@
     )
       return directMatch;
 
-    const submittedAtSec = Number(job?.submittedAtSec) || 0;
     const candidates = (Array.isArray(items) ? items : [])
       .filter((item) => {
-        if (!item?.hash || submittedAtSec <= 0 || Number(item.addedOn) < submittedAtSec) {
-          return false;
-        }
+        if (!item?.hash) return false;
         const hostMatched = job.trackerHost
           ? item.hosts.some(
               (host) => host === job.trackerHost || host.endsWith(`.${job.trackerHost}`)
             )
           : false;
+        if (!isNewquiAddCandidate(item, job, hostMatched)) return false;
         const titleMatched = namesExactlyMatch(item.name, job.title);
         const savePathMatched =
           !!job.savePath &&
@@ -7077,6 +7231,7 @@
     job.updatedAt = Date.now();
     quiAddJobs.set(jobKey, job);
     renderquiAddMonitor(job.row);
+    scheduleAdoptionReadyPage(jobKey, job);
     debugLog('qui cross-seed follow-up cancelled because manual adoption mode is active', {
       filename: job.filename,
       site: job.site
@@ -7119,26 +7274,36 @@
         throw new Error('Source torrent does not have the ANT root folder.');
     }
 
-    const config = getAntquiConfig(savePath);
+    const config = { ...getAntquiConfig(savePath), stopped: true };
     job.followUpStatus = 'adding';
     job.followUpSavePath = config.savePath;
     job.updatedAt = Date.now();
     quiAddJobs.set(jobKey, job);
     renderquiAddMonitor(job.row);
 
-    const submitted = await postToqui(config, [antDownloadUrl], shouldContinue);
+    const { hash, file } = await fetchAntTorrent(antDownloadUrl);
+    const submitted = shouldContinue() && (await postToqui(config, file, shouldContinue));
     if (!submitted || !shouldContinue()) {
       cancelquiCrossSeedFollowup(jobKey, job);
       return false;
     }
     cacheDelete(`qui-result:${job.filename}`);
+    job.followUpStatus = 'rechecking';
+    job.updatedAt = Date.now();
+    quiAddJobs.set(jobKey, job);
+    renderquiAddMonitor(job.row);
+    if (!(await recheckAntquiTorrent(config, hash, shouldContinue))) {
+      cancelquiCrossSeedFollowup(jobKey, job);
+      return false;
+    }
     job.followUpStatus = 'added';
-    job.followUpHash = antMatch?.hash || '';
+    job.antVerifiedHash = hash;
     job.updatedAt = Date.now();
     quiAddJobs.set(jobKey, job);
     markRowProcessingComplete(job.row, job.filename, reason);
     renderquiAddMonitor(job.row);
-    debugLog('qui cross-seed follow-up added ANT torrent', {
+    scheduleAdoptionReadyPage(jobKey, job);
+    debugLog('qui cross-seed follow-up added and rechecked ANT torrent', {
       filename: job.filename,
       site: job.site,
       savePath: config.savePath,
@@ -7238,6 +7403,7 @@
       job.updatedAt = Date.now();
       quiAddJobs.set(jobKey, job);
       renderquiAddMonitor(job.row);
+      scheduleAdoptionReadyPage(jobKey, job);
       debugLog('qui cross-seed follow-up failed', {
         filename: job.filename,
         site: job.site,
@@ -7288,8 +7454,9 @@
     const statusLabels = {
       pending: 'Polling for ANT cross-seed...',
       checking: 'Checking for ANT cross-seed...',
-      adding: 'Adding ANT torrent...',
-      added: 'ANT submitted to qui',
+      adding: 'Adding ANT torrent stopped...',
+      rechecking: 'Rechecking ANT torrent...',
+      added: 'ANT rechecked at 100% and started',
       missing: 'ANT not found in qui',
       failed: `ANT follow-up failed: ${job.followUpError || 'unknown error'}`
     };
@@ -7477,27 +7644,14 @@
         error
       });
     }
-    const automatic = Boolean(GM_config.get('qui_auto_trigger_adoption'));
-    const followupDelayMs = getquiCrossSeedFollowupDelayMs();
-    const delayMs = automatic ? (followupDelayMs > 0 ? followupDelayMs + 10000 : 5000) : 0;
     job.adoptionPageScheduled = true;
-    job.adoptionPageOpenAt = Date.now() + delayMs;
     job.updatedAt = Date.now();
     quiAddJobs.set(jobKey, job);
-    if (automatic) {
-      setTimeout(() => {
-        const currentJob = quiAddJobs.get(jobKey);
-        if (currentJob) return openAdoptionReadyPage(jobKey, currentJob);
-        return false;
-      }, delayMs);
-    } else {
-      void openAdoptionReadyPage(jobKey, job);
-    }
+    void openAdoptionReadyPage(jobKey, job);
     debugLog('auto qui adoption page scheduled', {
       filename: job.filename,
       torrentId: job.torrentId,
-      delayMs,
-      automatic
+      antVerifiedHash: job.antVerifiedHash || ''
     });
     return true;
   }
@@ -7513,6 +7667,11 @@
         error
       });
     }
+    // Automatic mode opens the ready page when the ANT follow-up recheck ends.
+    if (GM_config.get('qui_auto_trigger_adoption')) {
+      schedulequiCrossSeedFollowup(jobKey);
+      return;
+    }
     try {
       scheduleAdoptionReadyPage(jobKey, job);
     } catch (error) {
@@ -7522,7 +7681,6 @@
         error
       });
     }
-    if (GM_config.get('qui_auto_trigger_adoption')) schedulequiCrossSeedFollowup(jobKey);
   }
 
   async function pollquiAddJobs() {
@@ -7552,7 +7710,9 @@
 
           const matched = await findVerifiedquiAddJobMatch(quiItems, job);
           if (!matched) {
-            job.status = 'Submitted. Waiting for qui match...';
+            job.status = job.hash
+              ? 'Waiting for qui to confirm the torrent and files...'
+              : 'Submitted. Waiting for qui match...';
             job.updatedAt = Date.now();
             quiAddJobs.set(key, job);
             continue;
@@ -7561,6 +7721,7 @@
           job.progress = toPercent(matched.progress);
           job.state = matched.state;
           job.hash = matched.hash;
+          job.previousHashes = null;
           job.sourceContentPath = matched.contentPath;
           job.sourceSavePath = matched.savePath;
           job.status = isquiAddJobPending(job) ? 'Added' : 'Complete';
@@ -7579,6 +7740,7 @@
             handleCompletedquiAddJob(key, job);
           }
         } catch (error) {
+          job.status = 'qui lookup failed. Retrying...';
           debugLog('qui add monitor poll failed', {
             filename: job.filename,
             site: job.site,
@@ -8281,6 +8443,19 @@
     );
   }
 
+  function submittedquiHash(response) {
+    const body = String(response.responseText || '').trim();
+    if (body === 'Fails.') throw new Error('qBittorrent rejected the torrent.');
+    if (!body.startsWith('{')) return '';
+    const result = JSON.parse(body);
+    if (result.failure_count > 0 && !result.success_count && !result.pending_count)
+      throw new Error('qBittorrent rejected the torrent.');
+    const ids = result.added_torrent_ids;
+    return Array.isArray(ids) && ids.length === 1 && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(ids[0])
+      ? ids[0].toLowerCase()
+      : '';
+  }
+
   async function addTrackerMatchToqui(row, filename, match, button, autoAdded = false) {
     if (!match?.downloadUrl) return false;
 
@@ -8327,11 +8502,9 @@
       followUpStatus: '',
       followUpError: '',
       followUpSavePath: '',
-      followUpHash: '',
       followUpRunAt: 0,
       autoAdded: Boolean(autoAdded),
       adoptionPageScheduled: false,
-      adoptionPageOpenAt: 0,
       adoptionPageOpened: false,
       submittedAtSec: Math.floor(Date.now() / 1000),
       updatedAt: Date.now()
@@ -8345,6 +8518,17 @@
     debugLog('tracker qui add start', { filename, match, savePath: config.savePath });
 
     try {
+      try {
+        const recent = (await queryqui(config)).map(normalizequiItem);
+        job.previousHashes = new Set(
+          recent.filter((item) => item.addedOn >= job.submittedAtSec - 5).map((item) => item.hash)
+        );
+        const oldest =
+          recent.length >= config.limit ? Math.min(...recent.map((item) => item.addedOn)) + 1 : 0;
+        job.snapshotFloor = Math.max(job.submittedAtSec - 5, oldest);
+      } catch (error) {
+        debugLog('qui pre-add snapshot unavailable', { error });
+      }
       const submitted = await postToqui(
         config,
         [match.downloadUrl],
@@ -8355,6 +8539,7 @@
         renderquiAddMonitor(row);
         return false;
       }
+      job.hash = submittedquiHash(submitted);
       cacheDelete(`qui-result:${filename}`);
       job.status = 'Submitted';
       job.updatedAt = Date.now();

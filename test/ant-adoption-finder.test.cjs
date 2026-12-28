@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const nodeCrypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -44,6 +45,7 @@ const NativeDate = Date;
 
 class TestBlob {
   constructor(_parts = [], options = {}) {
+    this.parts = _parts;
     this.dataUrl = options.dataUrl || 'data:application/octet-stream;base64,';
     this.type = options.type || 'application/octet-stream';
   }
@@ -233,7 +235,9 @@ const context = {
       queueMicrotask(() => this.onload());
     }
   },
+  TextDecoder,
   crypto: {
+    subtle: globalThis.crypto.subtle,
     randomUUID() {
       tokenSequence += 1;
       return `test-token-${tokenSequence}`;
@@ -521,6 +525,9 @@ const context = {
         status: response.status,
         url,
         headers: new Headers(response.headers),
+        async arrayBuffer() {
+          return response.response;
+        },
         async text() {
           return response.responseText;
         }
@@ -543,6 +550,30 @@ const context = {
 
 vm.runInNewContext(instrumented, context, { filename: scriptPath });
 const api = context.__antAdoptionFinderPlusTests;
+
+function createTorrentFile(name = 'Example.mkv') {
+  const info = `d6:lengthi1e4:name${Buffer.byteLength(name)}:${name}12:piece lengthi16384e6:pieces20:${'p'.repeat(20)}e`;
+  const announce = 'https://anthelion.me/announce';
+  const bytes = Buffer.from(`d8:announce${announce.length}:${announce}4:info${info}e`);
+  return {
+    hash: nodeCrypto.createHash('sha1').update(info).digest('hex'),
+    response: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length)
+  };
+}
+
+function quiTorrentInfo(hash, state, progress) {
+  return {
+    status: 200,
+    responseText: JSON.stringify([{ hash, name: 'Example.mkv', state, progress }])
+  };
+}
+
+async function settleAdoptionReadyOpen() {
+  for (let index = 0; index < 5; index += 1) {
+    await webLockTail;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
 
 async function withInstantTimers(run) {
   const previousSetTimeout = context.setTimeout;
@@ -899,7 +930,15 @@ test('retains the original settings and cache identity', () => {
   assert.match(source, /const SCRIPT_PREFIX = 'ant-adoption-filename-cross-seed';/);
   assert.match(source, /id: 'ANTAdoptionFilenameCrossSeedConfig'/);
   assert.match(source, /\/\/ @name\s+ANT - Adoption cross-seed finder/);
-  assert.match(source, /\/\/ @version\s+0\.2\.9/);
+  const version = source.match(/^\/\/ @version\s+(\d+\.\d+\.\d+)$/m)?.[1];
+  assert.ok(version);
+  const readme = fs.readFileSync(
+    path.resolve(__dirname, '..', 'ant-adoption-finder-README.md'),
+    'utf8'
+  );
+  assert.ok(readme.includes('currently version `' + version + '`'));
+  assert.ok(readme.includes('metadata header now shows version `' + version + '`'));
+  assert.doesNotMatch(source + readme, /\u00e2[\u20ac\u2020]|\ufffd/u);
 });
 
 test('parses ANT sizes into GiB', () => {
@@ -2305,6 +2344,71 @@ test('only a successful new other-site submission resets polling', async () => {
   }
 });
 
+test('qui monitor follows the returned hash or a newly observed torrent through early progress', async () => {
+  const previousRequest = context.GM_xmlhttpRequest;
+  configValues.set('qui_base_url', 'https://qui.example');
+  configValues.set('qui_token', 'token');
+  const hash = 'a'.repeat(40);
+  const match = { site: 'Example', downloadUrl: 'https://tracker.example/download/1' };
+  const key = `Example.mkv:Example:${match.downloadUrl}`;
+  try {
+    for (const withId of [true, false]) {
+      api.clearquiAddJobs();
+      const row = createBatchRow('123');
+      let posted = false;
+      let progress = 0.005;
+      const old = {
+        name: 'Example.mkv',
+        hash: 'b'.repeat(40),
+        added_on: Math.floor(Date.now() / 1000),
+        tracker: 'https://announce.tracker.example',
+        state: 'stalledUP',
+        progress: 1
+      };
+      let lastUrl;
+      context.GM_xmlhttpRequest = (options) => {
+        lastUrl = options.url;
+        const current = {
+          ...old,
+          hash,
+          added_on: old.added_on - (withId ? 60 : 1),
+          state: 'downloading',
+          progress
+        };
+        let body = posted ? [old, current] : [old];
+        if (options.method === 'POST') {
+          posted = true;
+          body = withId
+            ? { added_torrent_ids: [hash.toUpperCase()] }
+            : { pending_count: 1, added_torrent_ids: [] };
+        }
+        queueMicrotask(() => options.onload({ status: 200, responseText: JSON.stringify(body) }));
+      };
+      await api.addTrackerMatchToqui(row, 'Example.mkv', match, { dataset: {} });
+      await new Promise(setImmediate);
+      const job = api.getquiAddJob(key);
+      assert.equal(job.hash, hash);
+      assert.equal(job.progress, 0.5);
+      assert.equal(lastUrl.includes('/info?hashes='), withId);
+      const table = row.querySelector('.ant-cross-seed-qui-monitor').children.at(-1);
+      assert.equal(table.children[1].children[2].textContent, '0.5%');
+      for (progress of [0.01, 0.35]) {
+        await api.pollquiAddJobs();
+        assert.ok(lastUrl.endsWith('/info?hashes=' + hash));
+        assert.equal(job.progress, progress * 100);
+        assert.equal(job.status, 'Added');
+      }
+      api.stopquiAddPolling();
+    }
+  } finally {
+    api.stopquiAddPolling();
+    api.clearquiAddJobs();
+    context.GM_xmlhttpRequest = previousRequest;
+    configValues.set('qui_base_url', '');
+    configValues.set('qui_token', '');
+  }
+});
+
 test('one malformed qui monitor response does not block later jobs in the same poll', async () => {
   configValues.set('qui_base_url', 'http://localhost:7476');
   configValues.set('qui_token', 'token');
@@ -2356,7 +2460,7 @@ test('one malformed qui monitor response does not block later jobs in the same p
 
   assert.equal(api.getquiAddJob('working-job').status, 'Added');
   assert.equal(api.getquiAddJob('working-job').progress, 50);
-  assert.equal(api.getquiAddJob('broken-job').status, undefined);
+  assert.equal(api.getquiAddJob('broken-job').status, 'qui lookup failed. Retrying...');
   api.clearquiAddJobs();
   configValues.set('qui_base_url', '');
   configValues.set('qui_token', '');
@@ -2815,10 +2919,8 @@ test('an auto-qui completion opens the ANT adoption-ready page only once', async
   const initialTimerCount = scheduledTimeouts.length;
   assert.equal(api.scheduleAdoptionReadyPage('job-key', job), true);
   assert.equal(api.scheduleAdoptionReadyPage('job-key', job), false);
-  assert.equal(openedTabs.length, initialCount);
-  assert.equal(scheduledTimeouts.length, initialTimerCount + 1);
-  assert.equal(scheduledTimeouts.at(-1).delay, 70000);
-  await scheduledTimeouts.at(-1).callback();
+  await settleAdoptionReadyOpen();
+  assert.equal(scheduledTimeouts.length, initialTimerCount);
   assert.equal(openedTabs.length, initialCount + 1);
   assert.match(openedTabs.at(-1).url, /ant_adoption_token=test-token-/);
   assert.equal(await api.openAdoptionReadyPage('job-key', job), false);
@@ -2872,11 +2974,8 @@ test('ready pages open serially while another page still owns the adoption flow'
   const initialOpenCount = openedTabs.length;
 
   api.scheduleAdoptionReadyPage('serial-first', firstJob);
-  const firstOpenTimer = scheduledTimeouts.at(-1);
   api.scheduleAdoptionReadyPage('serial-second', secondJob);
-  const secondOpenTimer = scheduledTimeouts.at(-1);
-
-  await Promise.all([firstOpenTimer.callback(), secondOpenTimer.callback()]);
+  await settleAdoptionReadyOpen();
   assert.equal(openedTabs.length, initialOpenCount + 1);
   assert.equal(firstJob.adoptionPageOpened, true);
   assert.equal(secondJob.adoptionPageOpened, false);
@@ -3077,11 +3176,13 @@ test('ANT follow-up targets the containing directory with companion files in the
   configValues.set('qui_base_url', 'https://qui.example');
   configValues.set('qui_token', 'token');
   const job = {
+    autoAdded: true,
     error: '',
     filename: 'Example.mkv',
     followUpRunAt: 0,
     followUpScheduled: true,
     followUpStatus: 'pending',
+    groupId: '456',
     hash: 'source-layout-hash',
     progress: 100,
     row: createRestorableRow('123'),
@@ -3089,11 +3190,14 @@ test('ANT follow-up targets the containing directory with companion files in the
     site: 'ExampleTracker',
     sourceContentPath: 'D:\\Media\\Release.Folder',
     sourceSavePath: 'D:\\Media',
-    state: 'complete'
+    state: 'complete',
+    torrentId: '123'
   };
   api.setquiAddJob('layout-follow-up-job', job);
   const requestCount = requestedUrls.length;
   const optionCount = requestedOptions.length;
+  const torrent = createTorrentFile();
+  const ok = { status: 200, responseText: 'Ok.' };
   requestResponses = [
     { status: 200, responseText: '[]' },
     { status: 200, responseText: '[]' },
@@ -3105,25 +3209,212 @@ test('ANT follow-up targets the containing directory with companion files in the
         { name: 'Release.Folder\\Example.sub' }
       ])
     },
-    { status: 200, responseText: '' }
+    { status: 200, response: torrent.response },
+    ok,
+    { status: 200, responseText: '[]' },
+    // Initial 100% from skip_checking is not evidence of a recheck.
+    quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
+    { status: 404, responseText: '' },
+    ok,
+    ok,
+    quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
+    quiTorrentInfo(torrent.hash, 'checkingUP', 0.4),
+    quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
+    ok
   ];
 
-  await api.runquiCrossSeedFollowup('layout-follow-up-job');
+  await withInstantTimers(() => api.runquiCrossSeedFollowup('layout-follow-up-job'));
 
   assert.equal(job.followUpStatus, 'added', job.followUpError);
-  assert.equal(requestedUrls.length, requestCount + 4);
+  assert.equal(job.antVerifiedHash, torrent.hash);
+  const requests = requestedOptions
+    .slice(optionCount)
+    .map(
+      ({ method = 'GET', url }) =>
+        `${method} ${url.replace(/^https:\/\/qui\.example\/proxy\/token\/api\/v2/, '')}`
+    );
+  assert.deepEqual(requests.slice(3), [
+    `GET ${api.getRowDownloadUrl(job.row)}`,
+    'POST /torrents/add',
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    'POST /torrents/stop',
+    'POST /torrents/pause',
+    'POST /torrents/recheck',
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    'POST /torrents/start'
+  ]);
+  assert.equal(requestedUrls.length, requestCount + 14);
   assert.match(requestedUrls[requestCount + 2], /torrents\/files\?hash=source-layout-hash$/);
   assert.equal(job.followUpSavePath, 'D:\\Media\\Release.Folder');
-  const addRequest = requestedOptions[optionCount + 3];
-  assert.equal(addRequest.method, 'POST');
+  const download = requestedOptions[optionCount + 3];
+  assert.equal(download.mode, 'same-origin');
+  assert.equal(download.credentials, 'same-origin');
+  const addEntries = requestedOptions[optionCount + 4].data.entries;
+  assert.equal(
+    addEntries.some(([name]) => name === 'urls'),
+    false
+  );
+  const file = addEntries.find(([name]) => name === 'torrents')[1];
+  assert.deepEqual(Buffer.from(file.parts[0]), Buffer.from(torrent.response));
   assert.deepEqual(
-    addRequest.data.entries.find(([name]) => name === 'savepath'),
+    addEntries.find(([name]) => name === 'savepath'),
     ['savepath', 'D:\\Media\\Release.Folder']
   );
+  assert.deepEqual(
+    addEntries.filter(([name]) => name === 'paused' || name === 'stopped'),
+    [
+      ['paused', 'true'],
+      ['stopped', 'true']
+    ]
+  );
+  assert.deepEqual(requestedOptions[optionCount + 9].data.entries, [['hashes', torrent.hash]]);
+  await settleAdoptionReadyOpen();
+  const markerKey = `ant-adoption-filename-cross-seed:adoption-ready-token:${job.adoptionReadyToken}`;
+  assert.equal(JSON.parse(storage.get(markerKey)).antHash, torrent.hash);
+  storage.delete(markerKey);
+  await api.releaseAdoptionReadyFlow(job.adoptionReadyToken);
 
   configValues.set('qui_auto_trigger_adoption', false);
   configValues.set('qui_base_url', '');
   configValues.set('qui_token', '');
+});
+
+test('ANT follow-up recheck fails closed without starting or verifying the torrent', async () => {
+  configValues.set('qui_auto_trigger_adoption', true);
+  configValues.set('qui_base_url', 'https://qui.example');
+  configValues.set('qui_token', 'token');
+  const torrent = createTorrentFile();
+  const ok = { status: 200, responseText: 'Ok.' };
+  const info = (state, progress, advanceMs = 0) => ({
+    ...quiTorrentInfo(torrent.hash, state, progress),
+    advanceMs
+  });
+  const other = {
+    status: 200,
+    responseText: JSON.stringify([
+      { hash: 'other', name: 'Example.mkv', state: 'stoppedUP', progress: 1 }
+    ])
+  };
+  const manualOn404 = {
+    status: 404,
+    responseText: '',
+    beforeResponse: () => configValues.set('qui_auto_trigger_adoption', false)
+  };
+  const cases = [
+    ['never appears', [{ ...other, advanceMs: 121000 }], /did not appear/],
+    ['appears late', [info('stoppedUP', 1, 121000)], /did not appear/],
+    [
+      'first checking sample late',
+      [info('stoppedUP', 1), ok, { ...ok, advanceMs: 20000 }, info('checkingUP', 0.4, 101000)],
+      /not observed/
+    ],
+    [
+      'completes late',
+      [info('stoppedUP', 1), ok, ok, info('checkingUP', 0.4), info('stoppedUP', 1, 7201000)],
+      /Timed out/
+    ],
+    [
+      'initial 100% only',
+      [info('stoppedUP', 1), ok, ok, info('stoppedUP', 1, 121000)],
+      /not observed/
+    ],
+    [
+      'finishes below 100%',
+      [info('pausedUP', 1), ok, ok, info('checkingDL', 0.2), info('pausedDL', 0.9)],
+      /below 100%/
+    ],
+    ['missing files', [info('stoppedUP', 1), ok, ok, info('missingFiles', 0)], /missingFiles/],
+    [
+      'stop rejected',
+      [info('stoppedUP', 1), { status: 409, responseText: '' }],
+      /stop failed with 409/
+    ],
+    [
+      'never finishes',
+      [info('stoppedUP', 1), ok, ok, info('checkingUP', 0.1, 7201000)],
+      /Timed out/
+    ],
+    [
+      'cancelled',
+      [
+        info('stoppedUP', 1),
+        ok,
+        { ...ok, beforeResponse: () => configValues.set('qui_auto_trigger_adoption', false) }
+      ],
+      null
+    ],
+    ['switched off during stop 404', [info('stoppedUP', 1), manualOn404], null],
+    [
+      'switched off during start 404',
+      [info('stoppedUP', 1), ok, ok, info('checkingUP', 0.4), info('stoppedUP', 1), manualOn404],
+      null
+    ]
+  ];
+  const previousNow = nowOverride;
+  try {
+    for (const [name, recheckResponses, error] of cases) {
+      nowOverride = 1000;
+      configValues.set('qui_auto_trigger_adoption', true);
+      const job = {
+        autoAdded: true,
+        error: '',
+        filename: 'Example.mkv',
+        followUpRunAt: 0,
+        followUpScheduled: true,
+        followUpStatus: 'pending',
+        groupId: '456',
+        progress: 100,
+        row: createRestorableRow('123'),
+        savePath: 'D:\\Media',
+        site: 'ExampleTracker',
+        state: 'complete',
+        torrentId: '123'
+      };
+      api.setquiAddJob(`recheck-${name}`, job);
+      const optionCount = requestedOptions.length;
+      const openCount = openedTabs.length;
+      requestResponses = [
+        { status: 200, responseText: '[]' },
+        { status: 200, responseText: '[]' },
+        { status: 200, response: torrent.response },
+        ok,
+        ...recheckResponses
+      ];
+      await withInstantTimers(() => api.runquiCrossSeedFollowup(`recheck-${name}`));
+      await settleAdoptionReadyOpen();
+      assert.equal(requestResponses.length, 0, name);
+      assert.equal(job.followUpStatus, error ? 'failed' : '', name);
+      if (error) assert.match(job.followUpError, error, name);
+      assert.equal(job.antVerifiedHash, undefined, name);
+      // Exactly the scripted requests: no pause, resume or start beyond them.
+      assert.equal(requestedOptions.length - optionCount, 4 + recheckResponses.length, name);
+      assert.equal(
+        requestedOptions
+          .slice(optionCount)
+          .some(({ url }) => /\/torrents\/(?:resume|pause)$/.test(url)),
+        false,
+        name
+      );
+      // The ready page still opens for manual handling, but without a verified hash.
+      assert.equal(openedTabs.length, openCount + 1, name);
+      const token = new URL(openedTabs.at(-1).url).searchParams.get('ant_adoption_token');
+      const markerKey = `ant-adoption-filename-cross-seed:adoption-ready-token:${token}`;
+      if (token) assert.equal(JSON.parse(storage.get(markerKey)).antHash, '', name);
+      storage.delete(markerKey);
+      const flow = api.getActiveAdoptionReadyFlow();
+      if (flow) await api.releaseAdoptionReadyFlow(flow.token);
+    }
+  } finally {
+    api.clearquiAddJobs();
+    requestResponses = [];
+    nowOverride = previousNow;
+    configValues.set('qui_auto_trigger_adoption', false);
+    configValues.set('qui_base_url', '');
+    configValues.set('qui_token', '');
+  }
 });
 
 test('ANT save path uses the source folder only with matching video evidence', () => {
@@ -3149,6 +3440,7 @@ test('switching to manual mode during a ready-page search prevents file polling'
   configValues.set('qui_base_url', 'https://qui.example');
   configValues.set('qui_token', 'token');
   const readyMarker = {
+    antHash: 'search-cancellation-hash',
     filename: 'Search cancellation.mkv',
     token: 'search-cancellation-token',
     torrentId: '169'
@@ -3374,14 +3666,12 @@ test('an uninitialized automatic page cannot hold the shared queue past two minu
   const initialOpenCount = openedTabs.length;
 
   api.scheduleAdoptionReadyPage('uninitialized-owner', owner);
-  const ownerOpenTimer = scheduledTimeouts.at(-1);
-  await ownerOpenTimer.callback();
+  await settleAdoptionReadyOpen();
   assert.equal(openedTabs.length, initialOpenCount + 1);
   assert.equal(api.getActiveAdoptionReadyFlow().handlingDeadlineAt, 121000);
 
   api.scheduleAdoptionReadyPage('uninitialized-contender', contender);
-  const contenderOpenTimer = scheduledTimeouts.at(-1);
-  await contenderOpenTimer.callback();
+  await settleAdoptionReadyOpen();
   assert.equal(openedTabs.length, initialOpenCount + 1);
   const contenderRetryTimer = scheduledTimeouts.at(-1);
 
@@ -3464,6 +3754,7 @@ test('a stale ready page stops before querying qui or adopting', async () => {
     torrentId: '123'
   };
   const staleMarker = {
+    antHash: 'ant-hash',
     filename: 'Example.mkv',
     token: 'stale-page-token',
     torrentId: '123'
@@ -3497,6 +3788,7 @@ test('ready-page initialization retries a transient flow read without consuming 
   configValues.set('qui_base_url', '');
   configValues.set('qui_token', '');
   const readyJob = {
+    antVerifiedHash: 'ant-hash',
     filename: 'Initialization retry.mkv',
     groupId: '612',
     torrentId: '278'
@@ -3533,38 +3825,7 @@ test('ready-page initialization retries a transient flow read without consuming 
   context.document.title = previousTitle;
 });
 
-test('automatic adoption page delay follows the configured cross-seed follow-up delay', () => {
-  const previousAutomatic = configValues.get('qui_auto_trigger_adoption');
-  const previousDelay = configValues.get('qui_cross_seed_followup_delay_seconds');
-  configValues.set('qui_auto_trigger_adoption', true);
-  try {
-    for (const [seconds, expectedDelay] of [
-      [0, 5000],
-      [1, 11000],
-      [60, 70000]
-    ]) {
-      configValues.set('qui_cross_seed_followup_delay_seconds', seconds);
-      const job = {
-        autoAdded: true,
-        filename: 'Delay.mkv',
-        groupId: '456',
-        torrentId: '123',
-        site: 'ExampleTracker'
-      };
-      const startedAt = Date.now();
-      assert.equal(api.scheduleAdoptionReadyPage(`delay-${seconds}`, job), true);
-      assert.equal(scheduledTimeouts.at(-1).delay, expectedDelay);
-      assert.ok(job.adoptionPageOpenAt >= startedAt + expectedDelay);
-      assert.ok(job.adoptionPageOpenAt <= Date.now() + expectedDelay);
-    }
-  } finally {
-    configValues.set('qui_auto_trigger_adoption', previousAutomatic);
-    if (previousDelay === undefined) configValues.delete('qui_cross_seed_followup_delay_seconds');
-    else configValues.set('qui_cross_seed_followup_delay_seconds', previousDelay);
-  }
-});
-
-test('adoption marker storage failure does not suppress completion follow-up work', () => {
+test('adoption marker storage failure does not suppress completion follow-up work', async () => {
   configValues.set('qui_auto_trigger_adoption', true);
   const job = {
     autoAdded: true,
@@ -3584,11 +3845,14 @@ test('adoption marker storage failure does not suppress completion follow-up wor
   });
   markerSetValueError = null;
 
+  await settleAdoptionReadyOpen();
+
   assert.equal(followUpSchedulingReached, true);
   assert.equal(job.adoptionPageScheduled, true);
+  assert.equal(job.adoptionPageOpened, false);
   assert.equal(job.adoptionReadyToken, undefined);
   assert.equal(scheduledTimeouts.length, initialTimerCount + 1);
-  assert.equal(scheduledTimeouts.at(-1).delay, 70000);
+  assert.equal(scheduledTimeouts.at(-1).delay, 10000);
   configValues.set('qui_auto_trigger_adoption', false);
 });
 
@@ -3627,7 +3891,7 @@ test('manual adoption still opens immediately when marker storage is unavailable
   context.location.href = previousHref;
 });
 
-test('Grabbed persistence failure does not suppress ready-page or follow-up scheduling', () => {
+test('Grabbed persistence failure does not suppress follow-up scheduling, which owns the ready page', () => {
   configValues.set('qui_auto_trigger_adoption', true);
   const row = createRow();
   const job = {
@@ -3649,10 +3913,10 @@ test('Grabbed persistence failure does not suppress ready-page or follow-up sche
   assert.doesNotThrow(() => api.handleCompletedquiAddJob('action-failure-job', job));
   actionSetValueError = null;
 
-  assert.equal(job.adoptionPageScheduled, true);
+  assert.equal(job.adoptionPageScheduled, undefined);
   assert.equal(job.followUpScheduled, true);
   assert.equal(job.followUpStatus, 'pending');
-  assert.equal(scheduledTimeouts.length, initialTimerCount + 2);
+  assert.equal(scheduledTimeouts.length, initialTimerCount + 1);
 
   const skippedJob = {
     ...job,
@@ -3682,7 +3946,7 @@ test('Grabbed persistence failure does not suppress ready-page or follow-up sche
   assert.equal(api.getTorrentAction(skippedJob.torrentId), 'already-adopted');
   assert.equal(skippedJob.adoptionPageScheduled, false);
   assert.equal(skippedJob.followUpScheduled, false);
-  assert.equal(scheduledTimeouts.length, initialTimerCount + 2);
+  assert.equal(scheduledTimeouts.length, initialTimerCount + 1);
   api.setTorrentAction(skippedJob.torrentId, '');
 
   configValues.set('qui_auto_trigger_adoption', false);
@@ -3924,6 +4188,7 @@ test('renders and preserves the adopted banner across the ANT refresh', async ()
   assert.equal(adoptionClicks, 0);
 
   const readyJob = {
+    antVerifiedHash: 'ant-hash',
     autoAdded: true,
     filename: 'Example.mkv',
     groupId: '456',
@@ -4001,6 +4266,7 @@ test('auto-adoption stages the refresh marker before clicking and rolls it back 
   const previousHref = context.location.href;
   configValues.set('qui_auto_trigger_adoption', true);
   const readyJob = {
+    antVerifiedHash: 'ant-hash',
     filename: 'Example.mkv',
     groupId: '456',
     torrentId: '123'
@@ -4080,6 +4346,7 @@ test('auto-adoption retries a transient ownership read immediately before the cl
   const previousHref = context.location.href;
   configValues.set('qui_auto_trigger_adoption', true);
   const readyJob = {
+    antVerifiedHash: 'ant-hash',
     filename: 'Example.mkv',
     groupId: '456',
     torrentId: '123'
@@ -4134,7 +4401,12 @@ test('auto-adoption accepts only the exact ANT adopt handler', async () => {
   context.location.href =
     'https://anthelion.me/torrents.php?id=456&torrentid=123&ant_adoption_ready=1';
   configValues.set('qui_auto_trigger_adoption', true);
-  const readyMarker = { filename: 'Example.mkv', token: 'handler-token', torrentId: '123' };
+  const readyMarker = {
+    antHash: 'ant-hash',
+    filename: 'Example.mkv',
+    token: 'handler-token',
+    torrentId: '123'
+  };
   const seedingItem = createAntquiItem();
   assert.equal(
     await api.claimAdoptionReadyFlow({
@@ -4299,7 +4571,12 @@ test('the ready page polls qui every ten seconds and adopts only after ANT is se
   configValues.set('qui_auto_trigger_adoption', true);
   configValues.set('qui_base_url', 'https://qui.example');
   configValues.set('qui_token', 'token');
-  const readyMarker = { filename: 'Example.mkv', token: 'poll-token', torrentId: '123' };
+  const readyMarker = {
+    antHash: 'verified-hash',
+    filename: 'Example.mkv',
+    token: 'poll-token',
+    torrentId: '123'
+  };
   nowOverride = 1000;
   assert.equal(
     await api.claimAdoptionReadyFlow({
@@ -4376,11 +4653,10 @@ test('the ready page polls qui every ten seconds and adopts only after ANT is se
           '',
           'empty-files-hash'
         ),
-        rawquiItem('stalledUP', 'https://anthelion.me/announce', undefined, '', 'wrong-file-hash'),
+        rawquiItem('stalledUP', 'https://anthelion.me/announce', undefined, '', 'verified-hash'),
         rawquiItem('downloading')
       ])
     },
-    { status: 200, responseText: '[]' },
     { status: 200, responseText: JSON.stringify([{ name: 'Different.mkv' }]) }
   ];
   const firstResult = await api.pollAdoptionReadyForqui(readyMarker, notice, 1000, 61000);
@@ -4388,8 +4664,9 @@ test('the ready page polls qui every ten seconds and adopts only after ANT is se
   assert.equal(adoptionClicks, 0);
   assert.equal(scheduledTimeouts.length, initialTimerCount + 1);
   assert.equal(scheduledTimeouts.at(-1).delay, 7000);
-  assert.match(requestedUrls[initialRequestCount + 1], /\/torrents\/files\?hash=empty-files-hash$/);
-  assert.match(requestedUrls[initialRequestCount + 2], /\/torrents\/files\?hash=wrong-file-hash$/);
+  // A seeding ANT torrent with matching files but a different hash is never considered.
+  assert.equal(requestedUrls.length, initialRequestCount + 2);
+  assert.match(requestedUrls[initialRequestCount + 1], /\/torrents\/files\?hash=verified-hash$/);
 
   nowOverride = 11000;
   requestResponses = [
@@ -4401,7 +4678,7 @@ test('the ready page polls qui every ten seconds and adopts only after ANT is se
           'https://anthelion.me/announce',
           undefined,
           '',
-          'exact-file-hash',
+          'verified-hash',
           'Release.Folder'
         )
       ])
@@ -4441,7 +4718,7 @@ test('the ready page polls qui every ten seconds and adopts only after ANT is se
       advanceMs: 1,
       status: 200,
       responseText: JSON.stringify([
-        rawquiItem('seeding', 'https://anthelion.me/announce', undefined, '', 'deadline-hash')
+        rawquiItem('seeding', 'https://anthelion.me/announce', undefined, '', 'verified-hash')
       ])
     },
     { status: 200, responseText: JSON.stringify([{ name: 'Example.mkv' }]) }
@@ -4481,6 +4758,7 @@ test('ready-page polling waits through absent and incomplete ANT states until 10
   configValues.set('qui_base_url', 'https://qui.example');
   configValues.set('qui_token', 'token');
   const readyMarker = {
+    antHash: 'progressive-ant-hash',
     filename: 'Progressive.mkv',
     token: 'progress-poll-token',
     torrentId: '321'
@@ -5698,6 +5976,7 @@ test('cancelling a selected row stops new requests and keeps accepted submission
           }),
           beforeResponse: stage === 'tracker lookup' ? cancel : undefined
         },
+        { status: 200, responseText: '[]' },
         {
           status: stage === 'accepted add' ? 200 : 404,
           beforeResponse: stage.endsWith(' add')
@@ -8325,6 +8604,7 @@ test('folder metadata survives processing, cached restoration, qui submission an
     job.hash = items[3].hash;
     assert.equal((await api.findVerifiedquiAddJobMatch([items[3]], job)).hash, items[3].hash);
 
+    job.antVerifiedHash = items[3].hash;
     api.createAdoptionReadyMarker(job);
     assert.equal(await api.claimAdoptionReadyFlow(job), true);
     context.location.href = api.buildAdoptionReadyUrl(job);
@@ -8407,10 +8687,12 @@ test('folder follow-up rejects an ANT single file and verifies every relative vi
   };
   let sourceFiles = [{ name: 'Followup/video/Followup.mkv' }];
   const posts = [];
+  const torrent = createTorrentFile(metadata.filename);
   context.GM_xmlhttpRequest = (options) => {
     let response;
     if (options.method === 'POST') {
       posts.push(options);
+      configValues.set('qui_auto_trigger_adoption', false); // Stop before the recheck loop.
       response = [];
     } else {
       const hash = new URL(options.url).searchParams.get('hash');
@@ -8444,8 +8726,16 @@ test('folder follow-up rejects an ANT single file and verifies every relative vi
     assert.equal(posts.length, 0);
     job.followUpStatus = 'pending';
     sourceFiles.push({ name: 'Followup/extras/Extra.mkv' });
+    requestResponses = [{ status: 403, responseText: 'Forbidden' }];
     await api.runquiCrossSeedFollowup('folder-followup');
-    assert.equal(job.followUpStatus, 'added', job.followUpError);
+    assert.equal(job.followUpStatus, 'failed');
+    assert.match(job.followUpError, /ANT torrent download returned HTTP 403.*sign in/);
+    assert.equal(job.antVerifiedHash, undefined);
+    assert.equal(posts.length, 0);
+    job.followUpStatus = 'pending';
+    requestResponses = [{ status: 200, response: torrent.response }];
+    await api.runquiCrossSeedFollowup('folder-followup');
+    assert.equal(job.followUpStatus, '', job.followUpError);
     assert.equal(posts.length, 1);
     assert.deepEqual(
       posts[0].data.entries.find(([name]) => name === 'savepath'),
