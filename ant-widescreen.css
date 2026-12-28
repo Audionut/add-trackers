@@ -444,31 +444,10 @@ a:focus-visible {
     --aw-thumb: 100px;
   }
 
-  html:not([data-ant-wide-off]):not(:has(input[type='password'], #site_extstyle_tr, #userform)):is(
-      [data-ant-wide],
-      :where(
-        :has(
-          > body:is(
-              #index,
-              #torrents,
-              #bookmarks,
-              #top10,
-              #artist,
-              #collage,
-              #collages,
-              #requests,
-              #wiki,
-              #user,
-              #invite,
-              #store,
-              #staff,
-              #upload,
-              #staffpm,
-              #forums
-            )
-        )
-      )
-    ) {
+  html:not([data-ant-wide-off]):is(
+      :not(:has(input[type='password'], #site_extstyle_tr, #userform)),
+      :has(#content #userform #settings_sections)
+    ):is([data-ant-wide], :where(:has(> body #wrapper #content))) {
     --aw-side: min(var(--aw-sidebar), var(--aw-side-limit));
     --aw-gradient: linear-gradient(var(--aw-heading), var(--aw-heading-end));
     body,
@@ -613,6 +592,56 @@ a:focus-visible {
       font-size: var(--aw-title);
     }
 
+    /* The editor has its own section navigation and may include password fields. */
+    #content #userform:has(#settings_sections) {
+      display: flex;
+      align-items: flex-start;
+      > :is(.settings_sidebar, .sidebar, .main_column) {
+        min-width: 0;
+        margin-inline: 0;
+        box-sizing: border-box;
+      }
+      gap: var(--aw-gap);
+      > :is(.settings_sidebar, .sidebar, #settings_sections) {
+        flex: 0 0 var(--aw-side);
+      }
+      > .main_column {
+        flex: 1 1 0;
+      }
+      #settings_sections {
+        position: static !important;
+        width: 100% !important;
+        box-sizing: border-box;
+        padding: var(--aw-panel-pad);
+        border-radius: var(--aw-radius);
+      }
+      table {
+        width: 100%;
+        table-layout: fixed;
+      }
+      :is(input, select, textarea) {
+        box-sizing: border-box;
+        max-width: 100%;
+      }
+      #styleurl {
+        width: 100%;
+      }
+      #settings_sections h2 {
+        font-size: var(--aw-font);
+      }
+      td {
+        padding: var(--aw-cell);
+        line-height: var(--aw-leading);
+      }
+      :is(input, textarea, select) {
+        font-size: inherit;
+      }
+      #submit {
+        color: white;
+        background: #256477;
+      }
+    }
+
     /* Size the tracks once. The site's grid otherwise applies a second percentage
        to each column, even when the child widths are set with !important. */
     :is(
@@ -624,7 +653,7 @@ a:focus-visible {
       display: grid !important;
       grid-template-columns: minmax(0, 1fr) var(--aw-side) !important;
       grid-template-rows: auto !important;
-      gap: var(--aw-gap) !important;
+      gap: var(--aw-gap) max(var(--aw-gap), var(--aw-handle-space, 0px)) !important;
       align-items: start;
 
       > :is(.sidebar, .main_column) {
@@ -792,6 +821,17 @@ a:focus-visible {
         color: var(--aw-nav-color);
         background-color: #0006;
         border-radius: var(--aw-radius);
+      }
+
+      #content #userform #settings_sections {
+        background: var(--aw-panel);
+        border: var(--aw-border) solid var(--aw-edge);
+      }
+      #content #userform tr + tr {
+        border-color: var(--aw-edge);
+      }
+      #content #userform #settings_sections a:hover {
+        background: var(--aw-control);
       }
 
       #content .box,
@@ -1287,9 +1327,7 @@ a:focus-visible {
 }
 
 /* Keep paired columns when the external theme is used below the widescreen breakpoint. */
-:is(#wiki, #user, #store)
-  #content
-  > .thin:has(> .main_column):has(> .sidebar):not(:has(#userform)) {
+#wrapper #content > .thin:has(> .main_column):has(> .sidebar):not(:has(#userform)) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 28%);
   gap: 8px;
@@ -1330,9 +1368,7 @@ a:focus-visible {
   overflow: auto;
 }
 @media screen and (max-width: 575px) {
-  :is(#wiki, #user, #store)
-    #content
-    > .thin:has(> .main_column):has(> .sidebar):not(:has(#userform)) {
+  #wrapper #content > .thin:has(> .main_column):has(> .sidebar):not(:has(#userform)) {
     grid-template-columns: minmax(0, 1fr);
     > .sidebar {
       grid-column: 1;
@@ -1396,27 +1432,33 @@ a:focus-visible {
   padding: 0;
 }
 
-/* Profile, store, staff, invitations and upload forms. Leave the profile editor alone. */
-:is(#user, #store, #staff, #staffpm, #upload, #invite)
-  #content:not(:has(#userform, #site_extstyle_tr)) {
+/* Shared component sizing for pages with or without dedicated settings. */
+#wrapper #content:not(:has(#userform, #site_extstyle_tr)) {
   overflow-wrap: anywhere;
   & :is(.sidebar, .main_column, .box, .pad) {
     min-width: 0;
     max-width: 100%;
     box-sizing: border-box;
   }
-  & :is(.sidebar, .main_column) > .box {
+  & :is(.sidebar, .main_column) > .box:has(> table.store_table) {
     overflow-x: auto;
   }
-  & :is(.sidebar, .main_column) img {
-    max-width: 100%;
-    height: auto;
-  }
+
   & :is(table.layout, table.border, table.store_table, table.staff_table, table.message_table) {
     width: 100%;
     border-collapse: collapse;
   }
-  & table:not(.forum_post) > :is(tbody, thead) > tr > :is(td, th) {
+  &
+    table:is(.layout, .border, .store_table, .staff_table, .message_table):not(
+      .forum_post,
+      .torrent_table,
+      .forum_index,
+      .request_table,
+      .collage_table
+    )
+    > :is(tbody, thead)
+    > tr
+    > :is(td, th) {
     border: var(--aw-rule);
     padding: var(--aw-cell, 6px);
     font-size: var(--aw-list, 15px);
@@ -1622,4 +1664,327 @@ html #alerts > .alertbar > .aw-dismiss {
 html #alerts > .alertbar > .aw-dismiss:is(:hover, :focus-visible) {
   background: #0001;
   outline: 1px solid currentColor;
+}
+/* Slot controls project beyond the reel panel. Keep that area clear of payouts. */
+#store #wrapper #content .thin:has(#reelsa, .payout):has(> .sidebar) {
+  --aw-handle-space: 76px;
+  column-gap: var(--aw-handle-space);
+  > h3 {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    text-align: center;
+  }
+  > .main_column {
+    position: relative;
+    min-width: 0;
+  }
+  > .main_column > .box {
+    overflow: visible;
+  }
+  > .main_column > div:nth-of-type(2) > table {
+    width: 100%;
+    & > tbody > tr {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    & > tbody > tr > td {
+      border: none;
+      vertical-align: middle;
+    }
+    & :is(input:not([type='hidden']), select) {
+      width: auto;
+      min-width: 7ch;
+      box-sizing: content-box;
+      text-align: center;
+    }
+  }
+  & :is(#reelsa, #reelsb, #reelsc) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    max-width: 100%;
+  }
+  & :is(#reelsa, #reelsb, #reelsc) > img {
+    max-width: 18%;
+    height: auto;
+  }
+}
+@media (max-width: 960px) {
+  #store #wrapper #content .thin:has(#reelsa, .payout):has(> .sidebar) {
+    row-gap: 32px;
+    grid-template-columns: minmax(0, 1fr);
+    > .main_column {
+      margin-right: 70px;
+      width: auto;
+    }
+    > .sidebar {
+      grid-column: 1;
+      grid-row: 3;
+    }
+  }
+}
+
+/* Keep action controls and score tables inside their own panel. */
+#content :is(.checkers_game, .chess_game, .blackjack_game) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+}
+#content :is(.checkers_board_wrap, .chess_board_wrap) {
+  flex: 1 1 500px;
+  min-width: 0;
+  max-width: min(100%, 720px);
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 18px;
+  grid-template-rows: 18px auto 18px;
+}
+#content :is(.chess_board, .checkers_board) {
+  position: relative;
+  display: grid;
+  grid-column: 2;
+  grid-row: 2;
+  width: 100%;
+  aspect-ratio: 1;
+  box-sizing: border-box;
+  grid-template: repeat(var(--squares), minmax(0, 1fr)) / repeat(var(--squares), minmax(0, 1fr));
+  border: 2px solid var(--aw-edge, #686e78);
+}
+.chess_board {
+  --squares: 8;
+}
+.checkers_board {
+  --squares: 10;
+}
+:is(.chess_files, .checkers_files, .chess_ranks, .checkers_ranks) {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  font-size: 12px;
+}
+:is(.chess_ranks, .checkers_ranks) {
+  flex-direction: column;
+}
+:is(.chess_square, .checkers_square) {
+  position: relative;
+  cursor: pointer;
+}
+:is(.chess_light, .checkers_light) {
+  background-color: #cedbdd;
+}
+:is(.chess_dark, .checkers_dark) {
+  background-color: #436975;
+}
+:is(.chess_last, .checkers_last) {
+  box-shadow: inset 0 0 0 100px #ffdf5b55;
+}
+:is(.chess_cursor, .checkers_cursor) {
+  outline: 2px solid white;
+  outline-offset: -2px;
+}
+:is(.chess_target, .checkers_target)::after {
+  content: '';
+  position: absolute;
+  inset: 36%;
+  background: #1e423ea8;
+  border-radius: 50%;
+  pointer-events: none;
+}
+:is(.chess_piece, .checkers_piece) {
+  position: absolute;
+  width: calc(100% / var(--squares));
+  height: calc(100% / var(--squares));
+  pointer-events: none;
+}
+:is(.chess_piece, .chess_promote, .chess_swatch) {
+  background-position: center;
+  background-size: 90%;
+  background-repeat: no-repeat;
+}
+:is(.checkers_piece, .checkers_swatch) {
+  border-radius: 50%;
+  box-sizing: border-box;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+.checkers_white {
+  background-color: #ffefcf;
+  color: #32241f;
+}
+.checkers_black {
+  background-color: #201d24;
+  color: white;
+}
+.checkers_piece {
+  display: grid;
+  place-items: center;
+  box-shadow: inset 0 0 0 2px #888;
+}
+.checkers_king::after {
+  content: '♚';
+  font-size: clamp(14px, 2vw, 32px);
+}
+:is(.chess_movable, .checkers_movable) {
+  filter: drop-shadow(0 0 3px white);
+}
+:is(.chess_selected, .checkers_selected) {
+  outline: 3px solid #ffce48;
+  outline-offset: -3px;
+}
+.checkers_taken {
+  opacity: 0.4;
+}
+:is(.chess_gone, .checkers_gone) {
+  opacity: 0;
+}
+:is(.chess_panel, .checkers_panel) {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+:is(
+  .chess_player,
+  .checkers_player,
+  .chess_actions,
+  .checkers_actions,
+  .chess_replay,
+  .checkers_replay,
+  .chess_promotion
+) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px;
+}
+:is(.chess_to_move, .checkers_to_move, .chess_current, .checkers_current) {
+  background: #407a8366;
+}
+:is(.chess_swatch, .checkers_swatch) {
+  width: 20px;
+  height: 20px;
+}
+#content .chess_promote {
+  width: 48px;
+  height: 48px;
+  cursor: pointer;
+}
+:is(.chess_moves, .checkers_moves) {
+  max-height: 320px;
+  overflow: auto;
+}
+:is(.chess_jump, .checkers_jump) {
+  cursor: pointer;
+}
+#content :is(.chess_table, .checkers_table, .chess_move_list, .checkers_move_list) {
+  width: 100%;
+  border: var(--aw-rule);
+}
+#content :is(.chess_table, .checkers_table, .chess_move_list, .checkers_move_list) td {
+  border: var(--aw-rule);
+  padding: var(--aw-cell, 5px);
+}
+.chess_wK {
+  background-image: url('https://anthelion.me/static/chess/pieces/wK.svg');
+}
+.chess_wQ {
+  background-image: url('https://anthelion.me/static/chess/pieces/wQ.svg');
+}
+.chess_wR {
+  background-image: url('https://anthelion.me/static/chess/pieces/wR.svg');
+}
+.chess_wB {
+  background-image: url('https://anthelion.me/static/chess/pieces/wB.svg');
+}
+.chess_wN {
+  background-image: url('https://anthelion.me/static/chess/pieces/wN.svg');
+}
+.chess_wP {
+  background-image: url('https://anthelion.me/static/chess/pieces/wP.svg');
+}
+.chess_bK {
+  background-image: url('https://anthelion.me/static/chess/pieces/bK.svg');
+}
+.chess_bQ {
+  background-image: url('https://anthelion.me/static/chess/pieces/bQ.svg');
+}
+.chess_bR {
+  background-image: url('https://anthelion.me/static/chess/pieces/bR.svg');
+}
+.chess_bB {
+  background-image: url('https://anthelion.me/static/chess/pieces/bB.svg');
+}
+.chess_bN {
+  background-image: url('https://anthelion.me/static/chess/pieces/bN.svg');
+}
+.chess_bP {
+  background-image: url('https://anthelion.me/static/chess/pieces/bP.svg');
+}
+
+#content :is(.chess_inline_form, .checkers_inline_form) {
+  display: inline;
+}
+#content :is(.checkers_lobby_new, .chess_lobby_new) form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+#content :is(.chess_player_name, .checkers_player_name) {
+  flex: 1;
+}
+#content :is(.chess_offer, .checkers_offer) {
+  flex-basis: 100%;
+}
+#content :is(.chess_notice, .checkers_notice) {
+  color: #ffd479;
+}
+#content :is(.chess_status, .checkers_status) {
+  padding: 10px 0;
+}
+#content :is(.chess_move_list, .checkers_move_list) {
+  font-family: monospace;
+}
+#content :is(.chess_jump, .checkers_jump):hover {
+  text-decoration: underline;
+}
+#content :is(.chess_board, .checkers_board) > :is(button, .chess_square, .checkers_square) {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  min-width: 0;
+  min-height: 0;
+}
+#content :is(.chess_game, .checkers_game, .blackjack_game) :is(button, input[type='submit']) {
+  cursor: pointer;
+}
+#content :is(.checkers_game, .chess_game, .blackjack_game) .hidden {
+  display: none;
+}
+#blackjack #content :is(.main_column, .box, .pad) {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#blackjack #content .box {
+  overflow-x: auto;
+}
+#blackjack #content :is(button, input[type='submit']) {
+  min-height: 2.25em;
+  white-space: normal;
+}
+#blackjack #content :is(table, canvas, img) {
+  max-width: 100%;
+}
+#blackjack #content table {
+  margin-inline: auto;
+}
+#blackjack #content :is(.actions, .controls) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
