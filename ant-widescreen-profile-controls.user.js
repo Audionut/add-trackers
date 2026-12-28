@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT Widescreen Profile Controls
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      1.0.5
+// @version      1.0.6
 // @description  Customize Anthelion layouts with real page previews and reversible local previews.
 // @author       Audionut
 // @match        https://anthelion.me/*
@@ -35,7 +35,14 @@
   ];
   let timer, dialog, status, keep;
   function supportedRoute() {
-    const actions = new URLSearchParams(location.search).getAll('action');
+    const query = new URLSearchParams(location.search);
+    const actions = query.getAll('action');
+    if (location.pathname === '/user.php') {
+      const profile =
+        !actions.length && query.getAll('id').length === 1 && /^[1-9]\d*$/.test(query.get('id'));
+      const invite = actions.length === 1 && actions[0] === 'invite';
+      return location.hash !== '#ant-wide-off' && (profile || invite);
+    }
     const requestView =
       location.pathname === '/requests.php' &&
       actions.length === 1 &&
@@ -50,7 +57,7 @@
       actions.length === 1 &&
       ['viewforum', 'viewthread'].includes(actions[0]);
     return (
-      /^\/(?:index\.php|torrents\.php|bookmarks\.php|top10\.php|forums\.php|artist\.php|collages?\.php|requests\.php|wiki\.php)?$/.test(
+      /^\/(?:index\.php|torrents\.php|bookmarks\.php|top10\.php|forums\.php|artist\.php|collages?\.php|requests\.php|wiki\.php|store\.php|staff\.php|upload\.php|staffpm\.php)?$/.test(
         location.pathname
       ) &&
       (!actions.length || forumView || requestView || wikiView) &&
@@ -164,6 +171,12 @@
     collage: 'Collage details',
     requests: 'Requests',
     request: 'Request details',
+    profile: 'User profile',
+    invite: 'Invites',
+    store: 'Store',
+    staff: 'Staff',
+    upload: 'Upload',
+    staffpm: 'Staff messages',
     wiki: 'Wiki',
     forums: 'Forums',
     thread: 'Forum threads'
@@ -178,6 +191,16 @@
           document.querySelector('.torrents_details')
           ? 'film'
           : 'browse';
+      case '/user.php':
+        return query.get('action') === 'invite' ? 'invite' : 'profile';
+      case '/store.php':
+        return 'store';
+      case '/staff.php':
+        return 'staff';
+      case '/upload.php':
+        return 'upload';
+      case '/staffpm.php':
+        return 'staffpm';
       case '/wiki.php':
         return 'wiki';
       case '/forums.php':
@@ -199,7 +222,7 @@
   }
 
   const extra = [
-    ['showBackdrop', 'Show background image', false],
+    ['showBackdrop', 'Show background image', true],
     ['tileBackdrop', 'Tile image', false],
     ['dark', 'PTP colours', true],
     ['linked', 'Scale widths with layout', true],
@@ -264,6 +287,12 @@
     collage: 'poster gallery-gap image',
     requests: 'list filter cell',
     request: 'cover list cell image post',
+    profile: 'sidebar gap image',
+    invite: 'list cell',
+    store: 'sidebar gap list cell',
+    staff: 'list cell',
+    upload: 'font cell',
+    staffpm: 'post cell image',
     wiki: 'sidebar gap image',
     forums: 'list cell',
     thread: 'avatar post image cell'
@@ -394,9 +423,9 @@
       return;
     }
     target.textContent = sheet(settings, includeLayout);
+    const file = name + (name === 'haze' ? '.png' : '.jpg');
+    const url = new URL('/static/styles/ambiance/images/' + file, location.origin);
     if (!loadingImages.has(name)) {
-      const file = name + (name === 'haze' ? '.png' : '.jpg');
-      const url = new URL('/static/styles/ambiance/images/' + file, location.origin);
       loadingImages.set(
         name,
         encodeImage(url.href).finally(() => loadingImages.delete(name))
@@ -415,14 +444,22 @@
           GM_setValue(cacheKey, data);
       })
       .catch(() => {
-        /* Leave the configured colour in place if the image cannot load. */
+        if (paints.get(target) === token && target.isConnected) {
+          // A denied userscript download must not prevent the site's own image loading.
+          target.textContent = sheet({ ...settings, backdrop: url.href }, includeLayout);
+        }
       });
   }
 
   function sanitize(input, partial = false) {
     const result = {};
     if (['', 'profile', ...builtins].includes(input?.builtin)) result.builtin = input.builtin;
-    else if (!partial) result.builtin = '';
+    else if (!partial) result.builtin = 'profile';
+    if (!partial)
+      result.textScale =
+        Number.isInteger(input?.textScale) && input.textScale >= 70 && input.textScale <= 180
+          ? input.textScale
+          : 100;
     const data = input?.backdrop;
     if (typeof data === 'string' && (data === '' || imageData.test(data))) result.backdrop = data;
     else if (!partial) result.backdrop = '';
@@ -455,12 +492,23 @@
     return css.slice(css.indexOf('/* Shared site layout'), css.indexOf('@media'));
   }
 
+  const fontFields = new Set([
+    'font',
+    'title',
+    'menu-font',
+    'search-font',
+    'info-font',
+    'post',
+    'list',
+    'news',
+    'row'
+  ]);
   function sheet(settings, includeLayout = true) {
     const vars = fields
       .filter(([, , v]) => typeof v !== 'boolean')
       .map(
         ([name, , v, , , unit]) =>
-          `--aw-${name}:${settings[name]}${typeof v === 'number' ? (unit ?? 'px') : ''};`
+          `--aw-${name}:${fontFields.has(name) ? (settings[name] * settings.textScale) / 100 : settings[name]}${typeof v === 'number' ? (unit ?? 'px') : ''};`
       )
       .join('');
     // Only the external file carries the installation marker before the media block.
@@ -519,15 +567,92 @@
     if (keep) keep.disabled = true;
   }
 
+  const alertsKey = 'ant_widescreen_dismissed_alerts_v1';
+  function dismissedAlerts() {
+    const saved = GM_getValue(alertsKey, []);
+    return new Set(Array.isArray(saved) ? saved : []);
+  }
+
+  // Input values don't contribute to textContent. Links, markup and the dismiss
+  // control therefore don't affect the exact message used for matching.
+  function syncAlerts(doc, enabled, preview = false) {
+    const container = doc.getElementById('alerts');
+    if (!container) return;
+    const dismissed = enabled ? dismissedAlerts() : new Set();
+    const bars = container.querySelectorAll(':scope > .alertbar');
+    for (const bar of bars) {
+      const text = bar.textContent;
+      const hide = dismissed.has(text);
+      if (hide && !bar.hidden) {
+        bar.dataset.awDismissed = '';
+        bar.hidden = true;
+      } else if (!hide && bar.hasAttribute('data-aw-dismissed')) {
+        bar.removeAttribute('data-aw-dismissed');
+        bar.hidden = false;
+      }
+      const existing = bar.querySelector(':scope > .aw-dismiss');
+      if (!enabled || !text.trim()) {
+        existing?.remove();
+        continue;
+      }
+      if (existing || preview) continue;
+      const button = doc.createElement('input');
+      button.type = 'button';
+      button.value = '×';
+      button.className = 'aw-dismiss';
+      button.title = 'Dismiss this alert';
+      button.setAttribute('aria-label', button.title);
+      button.onclick = (event) => {
+        event.stopPropagation();
+        const messages = dismissedAlerts();
+        messages.add(bar.textContent);
+        GM_setValue(alertsKey, [...messages]);
+        updateAlerts();
+      };
+      bar.append(button);
+    }
+    container.toggleAttribute(
+      'data-aw-empty',
+      enabled && bars.length > 0 && [...bars].every((bar) => bar.hasAttribute('data-aw-dismissed'))
+    );
+  }
+
+  let alertsEnabled = false;
+  function updateAlerts() {
+    syncAlerts(document, alertsEnabled);
+  }
+
+  function watchAlerts() {
+    let container;
+    const changes = new MutationObserver(updateAlerts);
+    function attach() {
+      const next = document.getElementById('alerts');
+      if (container === next) return;
+      changes.disconnect();
+      container = next;
+      if (container) {
+        changes.observe(container, { subtree: true, childList: true, characterData: true });
+        updateAlerts();
+      }
+    }
+    new MutationObserver(attach).observe(document.body, { childList: true, subtree: true });
+    attach();
+  }
+
   function apply(config, early = false) {
     clear();
+    if (!early) {
+      alertsEnabled =
+        config.enabled !== false && (external || (config.enabled === true && supported()));
+      updateAlerts();
+    }
     if (config.enabled === false || !(early ? supportedRoute() : supported())) return;
     root.removeAttribute('data-ant-wide-off');
     if (!early && (external || config.enabled === true) && pageType() === 'browse') {
       restoreBrowse = formatBrowse(document);
     }
-    // No local preference yet. Let an installed stylesheet run with its defaults.
-    if (config.enabled !== true) return;
+    // Keep standalone installs opt-in, but honour the installed theme’s profile background.
+    if (config.enabled !== true && !external) return;
     const settings = resolved(config, pageType());
     paint(style, settings, !external);
     document.head.append(style);
@@ -546,6 +671,8 @@
 
   function disable() {
     clear();
+    alertsEnabled = false;
+    updateAlerts();
     dialog?.close();
     GM_setValue(key, { ...read(), enabled: false });
   }
@@ -557,10 +684,16 @@
     top: '/top10.php',
     collections: '/collages.php',
     requests: '/requests.php',
+    invite: '/user.php?action=invite',
+    store: '/store.php',
+    staff: '/staff.php',
+    upload: '/upload.php',
+    staffpm: '/staffpm.php',
     wiki: '/wiki.php',
     forums: '/forums.php'
   };
   const details = {
+    profile: ['/user.php', 'id'],
     film: ['/torrents.php', 'id'],
     artist: ['/artist.php', 'id'],
     collage: ['/collages.php', 'id'],
@@ -627,9 +760,17 @@
       const { signal } = controller;
       liveStyle = null;
       frame.style.visibility = 'hidden';
-      const id = choices.get(selected);
+      let id = choices.get(selected);
       const local = selected === current && !id;
       let path = routes[selected];
+      if (selected === 'profile' && !id && !local) {
+        const edit = recoveryUrl();
+        if (edit) {
+          id = new URL(edit, location.origin).searchParams.get('userid');
+          item.value = id;
+          choices.set(selected, id);
+        }
+      }
       if (selected === 'collections' && document.querySelector('#menu a[href*="collage.php"]'))
         path = '/collage.php';
       if (details[selected] && !local) {
@@ -668,6 +809,7 @@
         doc.documentElement.className = copy.documentElement.className;
         doc.body.replaceWith(doc.importNode(copy.body, true));
         if (selected === 'browse') formatBrowse(doc);
+        syncAlerts(doc, true, true);
         doc.body.inert = true;
         liveStyle = doc.createElement('style');
         doc.head.append(liveStyle);
@@ -897,6 +1039,31 @@
       $('#example').value = example;
       $('#example').disabled = !!scope;
       section.innerHTML = `<strong>${pages[scope] || 'Main settings'}</strong><p>${scope ? 'Inherits Main. ↶ clears a local override.' : 'Defaults for every page. Sizes in pixels unless marked.'}</p>`;
+      if (!scope) {
+        const scale = document.createElement('label');
+        scale.innerHTML =
+          '<span>Global text size</span><input type="range" name="textScale" min="70" max="180" step="1" style="width:110px;padding:0"><b></b><button type="button" title="Reset global text size">↶</button>';
+        const slider = scale.querySelector('input'),
+          reset = scale.querySelector('button');
+        function syncScale() {
+          slider.value = draft.textScale;
+          scale.querySelector('b').textContent = draft.textScale + '%';
+          reset.disabled = draft.textScale === 100;
+        }
+        slider.oninput = () => {
+          draft.textScale = slider.valueAsNumber;
+          syncScale();
+          draw();
+        };
+        reset.onclick = (event) => {
+          event.preventDefault();
+          draft.textScale = 100;
+          syncScale();
+          draw();
+        };
+        syncScale();
+        section.append(scale);
+      }
       const highlights = scope ? specific[scope].split(' ') : [];
       function add(container, name) {
         const [, label, initial, min, max] = fields.find((f) => f[0] === name);
@@ -1492,7 +1659,7 @@ a:focus-visible {
     --aw-thumb: 100px;
   }
 
-  html:not([data-ant-wide-off]):not(:has(input[type='password'], #site_extstyle_tr)):is(
+  html:not([data-ant-wide-off]):not(:has(input[type='password'], #site_extstyle_tr, #userform)):is(
       [data-ant-wide],
       :where(
         :has(
@@ -1506,6 +1673,12 @@ a:focus-visible {
               #collages,
               #requests,
               #wiki,
+              #user,
+              #invite,
+              #store,
+              #staff,
+              #upload,
+              #staffpm,
               #forums
             )
         )
@@ -1513,6 +1686,21 @@ a:focus-visible {
     ) {
     --aw-side: min(var(--aw-sidebar), var(--aw-side-limit));
     --aw-gradient: linear-gradient(var(--aw-heading), var(--aw-heading-end));
+    body,
+    #wrapper,
+    #content {
+      font-size: var(--aw-font);
+    }
+    #header #userinfo,
+    #header #userinfo a {
+      font-size: var(--aw-info-font);
+    }
+    #header #logo a {
+      font-size: calc(1.4 * var(--aw-font));
+    }
+    #content :is(input, textarea, select, button) {
+      font-size: inherit;
+    }
 
     body,
     #wrapper,
@@ -2313,8 +2501,10 @@ a:focus-visible {
   }
 }
 
-/* Wiki navigation is part of the base theme even below the widescreen breakpoint. */
-#wiki #content > .thin:has(> .main_column):has(> .sidebar) {
+/* Keep paired columns when the external theme is used below the widescreen breakpoint. */
+:is(#wiki, #user, #store)
+  #content
+  > .thin:has(> .main_column):has(> .sidebar):not(:has(#userform)) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 28%);
   gap: 8px;
@@ -2355,7 +2545,9 @@ a:focus-visible {
   overflow: auto;
 }
 @media screen and (max-width: 575px) {
-  #wiki #content > .thin:has(> .main_column):has(> .sidebar) {
+  :is(#wiki, #user, #store)
+    #content
+    > .thin:has(> .main_column):has(> .sidebar):not(:has(#userform)) {
     grid-template-columns: minmax(0, 1fr);
     > .sidebar {
       grid-column: 1;
@@ -2418,8 +2610,240 @@ a:focus-visible {
 #content #torrent_table .aw-files-placeholder {
   padding: 0;
 }
+
+/* Profile, store, staff, invitations and upload forms. Leave the profile editor alone. */
+:is(#user, #store, #staff, #staffpm, #upload, #invite)
+  #content:not(:has(#userform, #site_extstyle_tr)) {
+  overflow-wrap: anywhere;
+  & :is(.sidebar, .main_column, .box, .pad) {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  & :is(.sidebar, .main_column) > .box {
+    overflow-x: auto;
+  }
+  & :is(.sidebar, .main_column) img {
+    max-width: 100%;
+    height: auto;
+  }
+  & :is(table.layout, table.border, table.store_table, table.staff_table, table.message_table) {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  & table:not(.forum_post) > :is(tbody, thead) > tr > :is(td, th) {
+    border: var(--aw-rule);
+    padding: var(--aw-cell, 6px);
+    font-size: var(--aw-list, 15px);
+    line-height: var(--aw-leading, 145%);
+    vertical-align: top;
+  }
+  & :is(input, select, textarea) {
+    box-sizing: border-box;
+    max-width: 100%;
+  }
+  & textarea {
+    width: 100%;
+    resize: vertical;
+  }
+}
+:is(#staffpm, #user) #content .body img {
+  max-width: min(100%, var(--aw-image, 100%));
+  height: auto;
+}
+#staffpm #content :is(.body, textarea) {
+  font-size: var(--aw-post, 15px);
+}
+:is(#upload, #staffpm, #invite) #content table.layout {
+  table-layout: fixed;
+}
+:is(#upload, #staffpm, #invite) #content td.label {
+  width: 22%;
+  font-weight: bold;
+}
+#upload #content :is(input[type='file'], input[type='text'], input[type='url']) {
+  width: 100%;
+}
+@media screen and (max-width: 700px) {
+  #upload #content table.layout > tbody > tr > td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+
+/* Follow the selected profile background when the stylesheet is used alone. */
+@media screen and (min-width: 1200px) {
+  html:not([data-ant-wide], [data-ant-wide-off], [data-ant-wide-starting]):not(
+      :has(#userform, #site_extstyle_tr, input[type='password'])
+    ) {
+    &:has(> body.style_bg_carbon) {
+      --aw-site-image: url('https://anthelion.me/static/styles/ambiance/images/carbon.jpg');
+    }
+    &:has(> body.style_bg_space) {
+      --aw-site-image: url('https://anthelion.me/static/styles/ambiance/images/space.jpg');
+    }
+    &:has(> body.style_bg_haze) {
+      --aw-site-image: url('https://anthelion.me/static/styles/ambiance/images/haze.png');
+    }
+    &:has(> body.style_bg_blue-space) {
+      --aw-site-image: url('https://anthelion.me/static/styles/ambiance/images/blue-space.jpg');
+    }
+    &:has(> body.style_bg_constellation) {
+      --aw-site-image: url('https://anthelion.me/static/styles/ambiance/images/constellation.jpg');
+    }
+
+    &:has(
+      > body:is(
+          .style_bg_carbon,
+          .style_bg_space,
+          .style_bg_haze,
+          .style_bg_blue-space,
+          .style_bg_constellation
+        )
+    ) {
+      & :is(body, #wrapper, #content) {
+        background: transparent !important;
+      }
+      background-image: var(--aw-site-image);
+      background-size: cover;
+      background-attachment: fixed;
+      background-position: center top;
+    }
+  }
+}
+
+/* Noty appends these outside the normal page layout. Keep its visibility
+   and dismissal animations under site control. */
+html #noty_bottomRight_layout_container {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 10000000;
+  box-sizing: border-box;
+  width: min(360px, calc(100vw - 24px));
+  max-height: 60vh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--aw-font, 15px);
+}
+html #noty_bottomRight_layout_container > li {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 8px 0 0;
+  background: var(--aw-panel, #22262d) !important;
+  color: var(--aw-text, #eef1f4) !important;
+  border: var(--aw-border, 1px) solid var(--aw-edge, #686e78) !important;
+  border-radius: var(--aw-radius, 5px);
+  overflow: hidden;
+}
+html #noty_bottomRight_layout_container .noty_bar {
+  border-left: 4px solid #80bce8;
+}
+html #noty_bottomRight_layout_container .noty_type_error .noty_bar {
+  border-left-color: #ff8787;
+}
+html #noty_bottomRight_layout_container .noty_type_success .noty_bar {
+  border-left-color: #70ebcf;
+}
+html #noty_bottomRight_layout_container .noty_type_warning .noty_bar {
+  border-left-color: #ffd479;
+}
+html #noty_bottomRight_layout_container .noty_message {
+  padding: 12px;
+  font-size: inherit;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+html #noty_bottomRight_layout_container .noty_buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--aw-edge, #686e78) !important;
+  background: var(--aw-control, #191c22) !important;
+}
+html #noty_bottomRight_layout_container .noty_buttons a {
+  cursor: pointer;
+  margin: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--aw-edge, #686e78);
+  border-radius: var(--aw-radius, 5px);
+  color: var(--aw-control-text, #eef1f4);
+}
+html #noty_bottomRight_layout_container .noty_buttons .noty_button_view {
+  margin-right: auto;
+  background: #256477;
+  color: white;
+}
+html #noty_bottomRight_layout_container .noty_buttons a:is(:hover, :focus-visible) {
+  border-color: currentColor;
+  text-decoration: underline;
+}
+
+/* Site announcements stay in the header flow, separate from Noty popups. */
+html #alerts[data-aw-empty],
+html #alerts > .alertbar[data-aw-dismissed] {
+  display: none !important;
+}
+html #alerts > .alertbar {
+  position: relative;
+  box-sizing: border-box;
+  margin: 6px auto;
+  padding: 10px 42px;
+  border: 1px solid #8fd8aa;
+  border-radius: var(--aw-radius, 6px);
+  background: rgba(197, 247, 210, 0.94);
+  backdrop-filter: blur(8px);
+  color: #103a26;
+  font-size: var(--aw-font, 15px);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  box-shadow: 0 2px 8px #0003;
+}
+html #alerts > .alertbar:is(.warning, .warn) {
+  background: rgba(255, 234, 181, 0.96);
+  border-color: #e5bc5a;
+  color: #503500;
+}
+html #alerts > .alertbar:is(.error, .danger) {
+  background: rgba(255, 213, 213, 0.96);
+  border-color: #e18686;
+  color: #692323;
+}
+html #alerts > .alertbar a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+html #alerts > .alertbar > .aw-dismiss {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: bold 22px/1 system-ui;
+  cursor: pointer;
+}
+html #alerts > .alertbar > .aw-dismiss:is(:hover, :focus-visible) {
+  background: #0001;
+  outline: 1px solid currentColor;
+}
 `;
   GM_registerMenuCommand('Disable ANT widescreen', disable);
+  GM_registerMenuCommand('Restore dismissed ANT alerts', () => {
+    GM_setValue(alertsKey, []);
+    updateAlerts();
+  });
   GM_registerMenuCommand('ANT widescreen settings', openControls);
   GM_registerMenuCommand('Recover ANT profile stylesheet', () => {
     const url = recoveryUrl();
@@ -2463,8 +2887,11 @@ a:focus-visible {
       base.textContent = baseTheme();
       document.head.append(base);
     }
+    root.removeAttribute('data-ant-wide-starting');
     installMenu();
+    watchAlerts();
     if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(alertsKey, updateAlerts);
       GM_addValueChangeListener(key, (_key, _old, _value, remote) => {
         if (remote) restore();
       });
@@ -2484,6 +2911,7 @@ a:focus-visible {
     observer.disconnect();
     watchLogo();
     if (document.readyState === 'loading') {
+      root.setAttribute('data-ant-wide-starting', '');
       apply(read(), true);
       document.addEventListener('DOMContentLoaded', ready, { once: true });
     } else ready();
