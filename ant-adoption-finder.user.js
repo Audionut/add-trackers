@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT - Adoption cross-seed finder
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.3.0
+// @version      0.3.1
 // @description  Scan and filter ANT adoption torrents, then find filename and file-list matches on other trackers.
 // @author       Audionut with additions from Surferosa
 // @match        https://anthelion.me/torrents.php?type=adoption*
@@ -1513,7 +1513,13 @@
   const qui_ANT_RECHECK_POLL_INTERVAL_MS = 2000;
   const qui_ANT_RECHECK_START_TIMEOUT_MS = 2 * 60 * 1000;
   const qui_ANT_RECHECK_TIMEOUT_MS = 2 * 60 * 60 * 1000;
-  const qui_PENDING_STATES = new Set(['checkingresumedata', 'queuedup']);
+  const qui_PENDING_STATES = new Set([
+    'checkingresumedata',
+    'checkingup',
+    'checkingdl',
+    'queuedup',
+    'moving'
+  ]);
   const refreshedRowKeys = new Set();
   const iconDataUrlPromises = new Map();
   const debugLogCounts = new Map();
@@ -1538,12 +1544,14 @@
   }
 
   async function sleepWithButtonCountdown(ms, button, progressText, shouldContinue = () => true) {
-    const seconds = Math.ceil(ms / 1000);
-    for (let remaining = seconds; remaining > 0; remaining -= 1) {
+    const deadline = Date.now() + ms;
+    while (ms > 0) {
       if (!shouldContinue()) return false;
-      if (button) button.textContent = `Waiting ${remaining}s ${progressText}...`;
-      await sleep(Math.min(1000, ms));
-      ms -= 1000;
+      if (button) button.textContent = `Waiting ${Math.ceil(ms / 1000)}s ${progressText}...`;
+      const delay = Math.min(1000, ms);
+      await sleep(delay);
+      // Background tabs can wake up minutes late. Also bound the wait if the clock moves back.
+      ms = Math.min(ms - delay, deadline - Date.now());
     }
     return shouldContinue();
   }
@@ -3785,7 +3793,7 @@
       const pubTime = item.pubDate ? Date.parse(String(item.pubDate)) : Number.NaN;
       const flags = normalizeApiStringList(item.flags);
       const trumpable =
-        isTruthyApiFlag(item.trumpable) || flags.some((flag) => /^trumpable$/i.test(flag));
+        isTruthyApiFlag(item.trumpable) || flags.some((flag) => /^trumpable\b/i.test(flag));
       const rawReleaseGroup = String(item.releaseGroup ?? '').trim();
       const releaseGroup =
         rawReleaseGroup && !RELEASE_GROUP_MARKER.test(rawReleaseGroup) ? rawReleaseGroup : '';
@@ -4052,7 +4060,10 @@
     bar.setAttribute('aria-label', 'Cross-seed processing progress');
     const text = document.createElement('span');
     text.className = 'ant-cross-seed-progress-text';
-    display.append(bar, text);
+    const followups = document.createElement('div');
+    followups.id = 'ant-qui-followups';
+    followups.hidden = true;
+    display.append(bar, text, followups);
     toolbar.insertAdjacentElement('afterend', display);
   }
 
@@ -4064,7 +4075,7 @@
       : null;
     const bountyPerGib = estimatedRate ?? Number.parseFloat(data?.bountyPerGib);
     const seeding = data?.seeding === true || data?.seeding === 'true';
-    const trumpable = data?.trumpable === true || data?.trumpable === 'true';
+    const trumpable = hasTrumpableMarker(data?.trumpable, data?.metadata);
     const mediaMatches = matchers.map((filter) => ({
       mode: filter.mode,
       matches: filter.matches(data)
@@ -4739,7 +4750,7 @@
           releaseGroup: row.dataset.antAdoptionReleaseGroup || '',
           seeding: row.dataset.antAdoptionSeeding,
           sizeGiB,
-          trumpable: row.dataset.antAdoptionTrumpable
+          trumpable: adoptionFilterState.skipTrumpable && isTrumpableRow(row)
         },
         action,
         matchers
@@ -5648,8 +5659,16 @@
     return url.href;
   }
 
+  function hasTrumpableMarker(flag, metadata) {
+    return isTruthyApiFlag(flag) || /\bTrumpable\b/i.test(metadata || '');
+  }
+
   function isTrumpableRow(row) {
-    return !!row.querySelector('.tl_trumpable') || /\bTrumpable\b/i.test(row.textContent || '');
+    return (
+      hasTrumpableMarker(row.dataset.antAdoptionTrumpable, row.dataset.antAdoptionMetadata) ||
+      !!row.querySelector('.tl_trumpable') ||
+      /\bTrumpable\b/i.test(row.querySelector('.group_info')?.textContent || row.textContent || '')
+    );
   }
 
   function shouldSkipTrumpableRows() {
@@ -6791,26 +6810,43 @@
     return { hash, file: new Blob([bytes], { type: 'application/x-bittorrent' }) };
   }
 
-  // Resolves true only after this exact torrent was seen checking (or below 100%) after the
+  // Resolves true only after this exact torrent was seen checking files after the
   // recheck request and then stopped at 100%. Never starts it on any other outcome.
-  async function recheckAntquiTorrent(config, hash, shouldContinue) {
+  async function recheckAntquiTorrent(config, hash, shouldContinue, report) {
     const startedAt = Date.now();
     let recheckedAt = 0;
     let sawChecking = false;
-    let sawIncomplete = false;
+    let lookupFailures = 0;
     while (shouldContinue()) {
-      await sleep(qui_ANT_RECHECK_POLL_INTERVAL_MS);
+      // Sample quickly at startup so a short checking state is less likely to fall between polls.
+      const early = recheckedAt && !sawChecking && Date.now() - recheckedAt < 10000;
+      await sleep(early ? 500 : qui_ANT_RECHECK_POLL_INTERVAL_MS);
       if (!shouldContinue()) break;
-      const item = await queryquiTorrent(config, hash);
+      let item;
+      try {
+        item = await queryquiTorrent(config, hash);
+        lookupFailures = 0;
+      } catch (error) {
+        if (!shouldContinue()) break;
+        if (++lookupFailures > 2) throw error;
+        report('Retrying qui lookup');
+        continue;
+      }
       if (!shouldContinue()) break;
       // Deadlines are checked before any new evidence, so a late (e.g. resumed-tab) response can't act.
       if (!recheckedAt) {
         if (Date.now() - startedAt > qui_ANT_RECHECK_START_TIMEOUT_MS) {
-          throw new Error('ANT torrent did not appear in qui.');
+          throw new Error('ANT torrent did not appear or finish its initial check in qui.');
         }
         if (!item) continue;
+        if (normalizeTorrentState(item.state).startsWith('checking')) {
+          report('Waiting for initial check to finish');
+          continue;
+        }
+        report('Stopping ANT torrent');
         if (!(await postquiTorrentAction(config, hash, shouldContinue, 'stop', 'pause'))) break;
         // Timed from the recheck request, so a slow POST response counts against both deadlines.
+        report('Requesting forced recheck');
         recheckedAt = Date.now();
         if (!(await postquiTorrentAction(config, hash, shouldContinue, 'recheck'))) break;
         continue;
@@ -6819,26 +6855,54 @@
       if (elapsedMs > qui_ANT_RECHECK_TIMEOUT_MS) {
         throw new Error('Timed out waiting for the ANT recheck; the torrent was left stopped.');
       }
-      if (!sawChecking && !sawIncomplete && elapsedMs > qui_ANT_RECHECK_START_TIMEOUT_MS) {
+      if (!sawChecking && elapsedMs > qui_ANT_RECHECK_START_TIMEOUT_MS) {
         // ponytail: qui serves a ~2s-old snapshot, so a check faster than that is missed and fails closed.
         throw new Error('ANT recheck was not observed; the torrent was left stopped.');
       }
       if (!item) throw new Error('ANT torrent disappeared from qui during recheck.');
       const state = normalizeTorrentState(item.state);
-      const stopped = /^(?:paused|stopped)(?:up|dl)$/.test(state);
+      // qui can return cached add-time snapshots after the recheck POST. Resume-data
+      // validation and its subsequent stoppedUP at 100% do not verify the files.
+      const checkingFiles = state === 'checkingup' || state === 'checkingdl';
+      report(item.state, checkingFiles ? toPercent(item.progress) : null);
       if (state === 'error' || state === 'missingfiles') {
         throw new Error(`ANT recheck failed: ${item.state}`);
       }
-      if (state.startsWith('checking')) {
+      if (checkingFiles) {
         sawChecking = true;
-      } else if ((toPercent(item.progress) ?? 0) < 100) {
-        if (sawChecking && stopped) throw new Error('ANT recheck finished below 100%.');
-        sawIncomplete = true;
-      } else if (stopped && (sawChecking || sawIncomplete)) {
-        return postquiTorrentAction(config, hash, shouldContinue, 'start', 'resume');
+      } else if (sawChecking && /^(?:paused|stopped)(?:up|dl)$/.test(state)) {
+        if (!Number.isFinite(item.progress) || item.raw.progress == null) continue;
+        if (toPercent(item.progress) !== 100) throw new Error('ANT recheck finished below 100%.');
+        return startVerifiedAntTorrent(config, hash, shouldContinue, report);
       }
     }
     return false;
+  }
+
+  async function startVerifiedAntTorrent(config, hash, shouldContinue, report) {
+    // A successful POST only acknowledges the request. Wait for the exact hash to leave stopped.
+    const deadline = Date.now() + 30000;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      report(attempt ? 'Retrying ANT start' : 'Starting verified ANT torrent');
+      if (!(await postquiTorrentAction(config, hash, shouldContinue, 'start', 'resume')))
+        return false;
+      for (let poll = 0; poll < 3; poll += 1) {
+        await sleep(qui_ANT_RECHECK_POLL_INTERVAL_MS);
+        if (!shouldContinue()) return false;
+        const item = await queryquiTorrent(config, hash);
+        if (!shouldContinue()) return false;
+        if (Date.now() > deadline || !item || toPercent(item.progress) !== 100) {
+          throw new Error('Could not confirm ANT startup at 100%.');
+        }
+        const state = normalizeTorrentState(item.state);
+        if (isquiItemSeeding(item) || state === 'queuedup') return true;
+        if (!['stoppedup', 'pausedup'].includes(state)) {
+          throw new Error(`Unexpected ANT state after start: ${item.state}`);
+        }
+        report('Waiting for ANT to start');
+      }
+    }
+    throw new Error('ANT remained stopped after two start requests.');
   }
 
   function normalizequiItem(item) {
@@ -7292,7 +7356,17 @@
     job.updatedAt = Date.now();
     quiAddJobs.set(jobKey, job);
     renderquiAddMonitor(job.row);
-    if (!(await recheckAntquiTorrent(config, hash, shouldContinue))) {
+    function report(state, progress = null) {
+      if (job.antState === state && job.antProgress === progress) return;
+      if (job.antState !== state) {
+        debugLog(`ANT recheck state for ${job.torrentId}`, { state, progress });
+      }
+      job.antState = state;
+      job.antProgress = progress;
+      renderquiAddMonitor(job.row);
+    }
+    report('Waiting for ANT torrent in qui');
+    if (!(await recheckAntquiTorrent(config, hash, shouldContinue, report))) {
       cancelquiCrossSeedFollowup(jobKey, job);
       return false;
     }
@@ -7455,7 +7529,7 @@
       pending: 'Polling for ANT cross-seed...',
       checking: 'Checking for ANT cross-seed...',
       adding: 'Adding ANT torrent stopped...',
-      rechecking: 'Rechecking ANT torrent...',
+      rechecking: `Rechecking ANT torrent: ${job.antState || 'waiting'}${Number.isFinite(job.antProgress) ? ' ' + formatPercent(job.antProgress) : ''}`,
       added: 'ANT rechecked at 100% and started',
       missing: 'ANT not found in qui',
       failed: `ANT follow-up failed: ${job.followUpError || 'unknown error'}`
@@ -7479,7 +7553,23 @@
     return container;
   }
 
+  function isActiveAntFollowup(job) {
+    return ['pending', 'checking', 'adding', 'rechecking'].includes(job.followUpStatus);
+  }
+
   function renderquiAddMonitor(row) {
+    // Grabbed rows can disappear from the table before their ANT recheck starts.
+    const followups = document.querySelector('#ant-qui-followups');
+    if (followups) {
+      const lines = [];
+      for (const job of quiAddJobs.values()) {
+        if (isActiveAntFollowup(job) || job.followUpStatus === 'failed') {
+          lines.push(`${job.filename} - ${getquiAddJobMonitorStatus(job)}`);
+        }
+      }
+      followups.hidden = !lines.length;
+      followups.textContent = lines.join('\n');
+    }
     const container = getquiMonitorContainer(row);
     const rowJobs = Array.from(quiAddJobs.values()).filter((job) => job.row === row);
     if (rowJobs.length === 0) {
@@ -7504,7 +7594,12 @@
 
     for (const job of rowJobs) {
       const rowElement = document.createElement('tr');
-      rowElement.dataset.state = job.error ? 'error' : isquiAddJobPending(job) ? 'working' : 'done';
+      rowElement.dataset.state =
+        job.error || job.followUpStatus === 'failed'
+          ? 'error'
+          : isquiAddJobPending(job) || isActiveAntFollowup(job)
+            ? 'working'
+            : 'done';
       [
         job.site,
         getquiAddJobMonitorStatus(job),
@@ -9815,6 +9910,12 @@
         grid-template-columns: minmax(180px, 1fr) minmax(260px, 2fr);
         margin: 0 0 12px;
         padding: 8px;
+      }
+
+      #ant-qui-followups {
+        grid-column: 1 / -1;
+        white-space: pre-line;
+        overflow-wrap: anywhere;
       }
 
       #ant-cross-seed-progress progress {

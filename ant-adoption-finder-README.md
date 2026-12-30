@@ -1,6 +1,6 @@
 # ANT Adoption Finder Plus
 
-This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.0`.
+This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.1`.
 
 The userscript scans ANT adoption listings, builds a saved multi-page view, filters and sorts the collected rows, and searches enabled trackers using the ANT filename and any tracker-specific metadata they require. It can also send matching torrents to qui, monitor their progress, mark rows as Grabbed or Ignored, and optionally complete the ANT adoption flow.
 
@@ -26,7 +26,7 @@ Use this method when replacing `ant-adoption-finder.user.js` and you want to ret
 3. Do not delete or uninstall that installed script.
 4. Click inside the source editor, select all of the old source, and replace it with the complete contents of [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js).
 5. Save the same installed script entry, normally with `Ctrl+S` or the editor's Save command.
-6. Confirm that its metadata header now shows version `0.3.0`.
+6. Confirm that its metadata header now shows version `0.3.1`.
 7. Make sure only one enabled copy of **ANT - Adoption cross-seed finder** is installed.
 8. Refresh the ANT adoption page and open **Settings** to verify the retained values.
 
@@ -219,6 +219,8 @@ Tracker matches include a **+qui** control. The row's qui section can also submi
 
 The script monitors other-site torrents submitted through these match controls. Before submission it checks recent torrents in qui. If qBittorrent returns a torrent ID, the monitor follows that hash directly. Otherwise it matches the new torrent using metadata, then polls by hash. A matching tracker and a pre-add snapshot allow up to five seconds of clock skew. Folder checks still verify the required files. When a monitored other-site torrent completes, the associated ANT row is marked Grabbed. A manually submitted tracker match is monitored, but the automatic ready-page workflow is reserved for matches selected by **Auto add best site torrent to qui**.
 
+The batch progress panel also shows pending ANT follow-ups, recheck states and failures, even when the Grabbed filter hides the source row. Keep the filtered page open until monitoring finishes. Reloading it clears active monitors.
+
 Other-site monitoring checks immediately, then starts with a 5-second interval. The interval increases by 5 seconds for each elapsed minute, up to once every 60 seconds. Successfully submitting a new other-site torrent resets that schedule; starting a row-processing run, selecting an existing monitored job, or a failed submission does not. Monitoring has no fixed 10-minute cutoff and continues while jobs remain pollable. This schedule is separate from ANT detail-page polling.
 
 ### Automatic site-torrent selection
@@ -259,8 +261,9 @@ After an automatically added other-site torrent completes, the script:
 3. Rechecks the ANT torrent before adoption:
    - downloads the ANT `.torrent` once using the signed-in ANT browser session, computes its info hash and sends those same bytes to qui;
    - adds the torrent to qui stopped (`paused` and `stopped` are both sent, for qBittorrent 4.x and 5.x);
-   - once that hash appears in qui, stops it (this also covers a copy that was already in the client) and forces a recheck;
-   - starts it (`start`, or `resume` on qBittorrent 4.x) only when it was seen checking or below 100% after the recheck request, and then stopped at 100%.
+   - once that hash appears in qui and any initial check finishes, stops it (this also covers a copy that was already in the client) and forces a recheck;
+   - starts it (`start`, or `resume` on qBittorrent 4.x) only after observing `checkingUP` or `checkingDL` for that hash after the recheck request, followed by a stopped state at 100%. The initial `checkingResumeData` state does not count as file verification.
+   - confirms the same hash is seeding or queued for upload. If it still reports stopped at 100% across three polls, the script retries start once. Automatic adoption still requires seeding.
 4. Opens the matching ANT detail page when the follow-up ends, carrying the verified hash. Only one automatic-adoption detail page is handled at a time. Other completed jobs wait for the active page to finish or time out.
 5. On the opened ANT page, polls qui every 10 seconds for up to 60 seconds until the torrent with that exact hash is both 100% complete and seeding. Other ANT torrents with the same files are ignored. A missing, downloading, or incomplete torrent keeps polling rather than ending the page workflow.
 6. Clicks the matching **Reserve for adoption** control and accepts its confirmation prompt only when the rechecked ANT torrent is 100% complete and seeding.
@@ -268,11 +271,11 @@ After an automatically added other-site torrent completes, the script:
 
 The recheck fails closed. The script does not start the torrent, the row shows **ANT follow-up failed**, and the opened page does not adopt automatically if any of these happen:
 
-- the torrent does not appear in qui within two minutes;
+- the torrent does not appear in qui or finish its initial check within two minutes;
 - a stop, recheck or start request fails, including qui refusing to stop a torrent that a transfer holds;
 - the torrent reports `error` or `missingFiles`;
 - the recheck finishes below 100%;
-- no checking state (and no drop below 100%) is seen within two minutes of the recheck request;
+- neither `checkingUP` nor `checkingDL` is seen within two minutes of the recheck request;
 - the recheck takes longer than two hours.
 
 A rejected or unanswered stop request means the torrent may still be running, for example a copy that was already in the client. Check its state in your client after any failure.
