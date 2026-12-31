@@ -2344,6 +2344,25 @@ test('only a successful new other-site submission resets polling', async () => {
   }
 });
 
+test('a throttled countdown uses elapsed time when the tab wakes up', async () => {
+  const previousNow = nowOverride;
+  const previousTimer = context.setTimeout;
+  let ticks = 0;
+  try {
+    nowOverride = 1000;
+    context.setTimeout = (callback) => {
+      ticks += 1;
+      nowOverride += 65000;
+      queueMicrotask(callback);
+    };
+    assert.equal(await api.sleepWithButtonCountdown(60000, {}, 'next row'), true);
+    assert.equal(ticks, 1);
+  } finally {
+    context.setTimeout = previousTimer;
+    nowOverride = previousNow;
+  }
+});
+
 test('qui monitor follows the returned hash or a newly observed torrent through early progress', async () => {
   const previousRequest = context.GM_xmlhttpRequest;
   configValues.set('qui_base_url', 'https://qui.example');
@@ -2357,6 +2376,7 @@ test('qui monitor follows the returned hash or a newly observed torrent through 
       const row = createBatchRow('123');
       let posted = false;
       let progress = 0.005;
+      let state = 'downloading';
       const old = {
         name: 'Example.mkv',
         hash: 'b'.repeat(40),
@@ -2372,7 +2392,7 @@ test('qui monitor follows the returned hash or a newly observed torrent through 
           ...old,
           hash,
           added_on: old.added_on - (withId ? 60 : 1),
-          state: 'downloading',
+          state,
           progress
         };
         let body = posted ? [old, current] : [old];
@@ -2396,6 +2416,12 @@ test('qui monitor follows the returned hash or a newly observed torrent through 
         await api.pollquiAddJobs();
         assert.ok(lastUrl.endsWith('/info?hashes=' + hash));
         assert.equal(job.progress, progress * 100);
+        assert.equal(job.status, 'Added');
+      }
+      progress = 1;
+      for (state of ['checkingUP', 'checkingDL', 'moving']) {
+        await api.pollquiAddJobs();
+        assert.equal(job.state, state);
         assert.equal(job.status, 'Added');
       }
       api.stopquiAddPolling();
@@ -3173,6 +3199,7 @@ test('ANT follow-up targets the containing directory with companion files in the
   );
 
   configValues.set('qui_auto_trigger_adoption', true);
+  configValues.set('qui_skip_recheck', true);
   configValues.set('qui_base_url', 'https://qui.example');
   configValues.set('qui_token', 'token');
   const job = {
@@ -3193,6 +3220,10 @@ test('ANT follow-up targets the containing directory with companion files in the
     state: 'complete',
     torrentId: '123'
   };
+  job.row.hidden = true;
+  const panel = {};
+  documentNodes.set('#ant-qui-followups', panel);
+  let checkingText;
   api.setquiAddJob('layout-follow-up-job', job);
   const requestCount = requestedUrls.length;
   const optionCount = requestedOptions.length;
@@ -3212,18 +3243,36 @@ test('ANT follow-up targets the containing directory with companion files in the
     { status: 200, response: torrent.response },
     ok,
     { status: 200, responseText: '[]' },
+    quiTorrentInfo(torrent.hash, 'checkingResumeData', 1),
     // Initial 100% from skip_checking is not evidence of a recheck.
     quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
     { status: 404, responseText: '' },
     ok,
     ok,
+    // A stale resume-data snapshot can still arrive after the forced recheck POST.
+    quiTorrentInfo(torrent.hash, 'checkingResumeData', 1),
     quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
+    { status: 503, responseText: '' },
     quiTorrentInfo(torrent.hash, 'checkingUP', 0.4),
-    quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
-    ok
+    {
+      ...quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
+      beforeResponse() {
+        checkingText = panel.textContent;
+      }
+    },
+    ok,
+    ...Array(3).fill(quiTorrentInfo(torrent.hash, 'stoppedUP', 1)),
+    ok,
+    quiTorrentInfo(torrent.hash, 'stalledUP', 1)
   ];
 
-  await withInstantTimers(() => api.runquiCrossSeedFollowup('layout-follow-up-job'));
+  try {
+    await withInstantTimers(() => api.runquiCrossSeedFollowup('layout-follow-up-job'));
+    assert.match(checkingText, /Example.mkv.*checkingUP 40.0%/);
+    assert.doesNotMatch(panel.textContent, /Example.mkv.*checkingUP/);
+  } finally {
+    documentNodes.delete('#ant-qui-followups');
+  }
 
   assert.equal(job.followUpStatus, 'added', job.followUpError);
   assert.equal(job.antVerifiedHash, torrent.hash);
@@ -3238,15 +3287,21 @@ test('ANT follow-up targets the containing directory with companion files in the
     'POST /torrents/add',
     `GET /torrents/info?hashes=${torrent.hash}`,
     `GET /torrents/info?hashes=${torrent.hash}`,
+    `GET /torrents/info?hashes=${torrent.hash}`,
     'POST /torrents/stop',
     'POST /torrents/pause',
     'POST /torrents/recheck',
     `GET /torrents/info?hashes=${torrent.hash}`,
     `GET /torrents/info?hashes=${torrent.hash}`,
     `GET /torrents/info?hashes=${torrent.hash}`,
-    'POST /torrents/start'
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    `GET /torrents/info?hashes=${torrent.hash}`,
+    'POST /torrents/start',
+    ...Array(3).fill(`GET /torrents/info?hashes=${torrent.hash}`),
+    'POST /torrents/start',
+    `GET /torrents/info?hashes=${torrent.hash}`
   ]);
-  assert.equal(requestedUrls.length, requestCount + 14);
+  assert.equal(requestedUrls.length, requestCount + 22);
   assert.match(requestedUrls[requestCount + 2], /torrents\/files\?hash=source-layout-hash$/);
   assert.equal(job.followUpSavePath, 'D:\\Media\\Release.Folder');
   const download = requestedOptions[optionCount + 3];
@@ -3254,7 +3309,7 @@ test('ANT follow-up targets the containing directory with companion files in the
   assert.equal(download.credentials, 'same-origin');
   const addEntries = requestedOptions[optionCount + 4].data.entries;
   assert.equal(
-    addEntries.some(([name]) => name === 'urls'),
+    addEntries.some(([name]) => name === 'urls' || name === 'skip_checking'),
     false
   );
   const file = addEntries.find(([name]) => name === 'torrents')[1];
@@ -3270,7 +3325,7 @@ test('ANT follow-up targets the containing directory with companion files in the
       ['stopped', 'true']
     ]
   );
-  assert.deepEqual(requestedOptions[optionCount + 9].data.entries, [['hashes', torrent.hash]]);
+  assert.deepEqual(requestedOptions[optionCount + 10].data.entries, [['hashes', torrent.hash]]);
   await settleAdoptionReadyOpen();
   const markerKey = `ant-adoption-filename-cross-seed:adoption-ready-token:${job.adoptionReadyToken}`;
   assert.equal(JSON.parse(storage.get(markerKey)).antHash, torrent.hash);
@@ -3278,8 +3333,71 @@ test('ANT follow-up targets the containing directory with companion files in the
   await api.releaseAdoptionReadyFlow(job.adoptionReadyToken);
 
   configValues.set('qui_auto_trigger_adoption', false);
+  configValues.delete('qui_skip_recheck');
   configValues.set('qui_base_url', '');
   configValues.set('qui_token', '');
+});
+
+test('ANT follow-up verifies a fast recheck from stoppedDL 0% to stoppedUP 100% and accepts a late seeding startup confirmation', async () => {
+  configValues.set('qui_auto_trigger_adoption', true);
+  configValues.set('qui_skip_recheck', true);
+  configValues.set('qui_base_url', 'https://qui.example');
+  configValues.set('qui_token', 'token');
+  const torrent = createTorrentFile();
+  const ok = { status: 200, responseText: 'Ok.' };
+  const previousNow = nowOverride;
+  try {
+    nowOverride = 1000;
+    const job = {
+      autoAdded: true,
+      error: '',
+      filename: 'FastCheck.mkv',
+      followUpRunAt: 0,
+      followUpScheduled: true,
+      followUpStatus: 'pending',
+      groupId: '456',
+      progress: 100,
+      row: createRestorableRow('123'),
+      savePath: 'D:\\Media',
+      site: 'ExampleTracker',
+      state: 'complete',
+      torrentId: '123'
+    };
+    api.setquiAddJob('fast-recheck-job', job);
+    requestResponses = [
+      { status: 200, responseText: '[]' },
+      { status: 200, responseText: '[]' },
+      { status: 200, response: torrent.response },
+      ok,
+      quiTorrentInfo(torrent.hash, 'checkingResumeData', 0),
+      quiTorrentInfo(torrent.hash, 'stoppedDL', 0),
+      ok,
+      ok,
+      // Stale pre-recheck snapshot, then completed recheck without an observed checkingDL poll.
+      quiTorrentInfo(torrent.hash, 'stoppedDL', 0),
+      quiTorrentInfo(torrent.hash, 'stoppedUP', 1),
+      ok,
+      // Background tab wakes up past the 30s retry window, already seeding at 100%.
+      { ...quiTorrentInfo(torrent.hash, 'stalledUP', 1), advanceMs: 35000 }
+    ];
+    await withInstantTimers(() => api.runquiCrossSeedFollowup('fast-recheck-job'));
+    await settleAdoptionReadyOpen();
+    assert.equal(requestResponses.length, 0);
+    assert.equal(job.followUpStatus, 'added', job.followUpError);
+    assert.equal(job.antVerifiedHash, torrent.hash);
+    const markerKey = `ant-adoption-filename-cross-seed:adoption-ready-token:${job.adoptionReadyToken}`;
+    assert.equal(JSON.parse(storage.get(markerKey)).antHash, torrent.hash);
+    storage.delete(markerKey);
+    await api.releaseAdoptionReadyFlow(job.adoptionReadyToken);
+  } finally {
+    api.clearquiAddJobs();
+    requestResponses = [];
+    nowOverride = previousNow;
+    configValues.set('qui_auto_trigger_adoption', false);
+    configValues.delete('qui_skip_recheck');
+    configValues.set('qui_base_url', '');
+    configValues.set('qui_token', '');
+  }
 });
 
 test('ANT follow-up recheck fails closed without starting or verifying the torrent', async () => {
@@ -3304,6 +3422,21 @@ test('ANT follow-up recheck fails closed without starting or verifying the torre
     beforeResponse: () => configValues.set('qui_auto_trigger_adoption', false)
   };
   const cases = [
+    [
+      'start accepted but still stopped',
+      [
+        info('stoppedUP', 1),
+        ok,
+        ok,
+        info('checkingUP', 0.4),
+        info('stoppedUP', 1),
+        ok,
+        ...Array(3).fill(info('stoppedUP', 1)),
+        ok,
+        ...Array(3).fill(info('stoppedUP', 1))
+      ],
+      /remained stopped/
+    ],
     ['never appears', [{ ...other, advanceMs: 121000 }], /did not appear/],
     ['appears late', [info('stoppedUP', 1, 121000)], /did not appear/],
     [
@@ -3317,8 +3450,32 @@ test('ANT follow-up recheck fails closed without starting or verifying the torre
       /Timed out/
     ],
     [
+      'resume data alone never proves the forced check',
+      [
+        info('stoppedUP', 1),
+        ok,
+        ok,
+        info('checkingResumeData', 1),
+        info('stoppedUP', 1),
+        info('checkingResumeData', 0),
+        info('stoppedUP', 1),
+        info('stoppedUP', 1, 121000)
+      ],
+      /not observed/
+    ],
+    [
       'initial 100% only',
       [info('stoppedUP', 1), ok, ok, info('stoppedUP', 1, 121000)],
+      /not observed/
+    ],
+    [
+      'stoppedDL stays incomplete without checking',
+      [info('stoppedDL', 0), ok, ok, info('stoppedDL', 0.5), info('stoppedDL', 0.5, 121000)],
+      /not observed/
+    ],
+    [
+      'downloading pre-recheck cannot skip observed checking',
+      [info('downloading', 0.5), ok, ok, info('stoppedUP', 1, 121000)],
       /not observed/
     ],
     [
@@ -5643,7 +5800,10 @@ test('filter lifecycle logging measures through browser presentation', () => {
 test('the page toggle hides trumpable rows and exposes them when disabled', () => {
   const normal = createRow();
   const trumpable = createRow({ trumpable: true });
-  filterRows = [normal, trumpable];
+  const marked = createRow();
+  const query = marked.querySelector;
+  marked.querySelector = (selector) => (selector === '.tl_trumpable' ? {} : query(selector));
+  filterRows = [normal, trumpable, marked];
   const state = {
     ...api.getDefaultAdoptionFilterState(),
     hideBelowBountyThreshold: false,
@@ -5653,12 +5813,16 @@ test('the page toggle hides trumpable rows and exposes them when disabled', () =
   api.applyAdoptionFilters();
   assert.equal(normal.hidden, false);
   assert.equal(trumpable.hidden, true);
+  assert.equal(marked.hidden, true);
+  const saved = { metadata: 'WEB / Trumpable (bad audio)', trumpable: false };
+  assert.equal(api.getAdoptionFilterResult(saved, '', [], state).hidden, true);
   assert.deepEqual([...api.getRows()], [normal]);
 
   state.skipTrumpable = false;
   api.applyAdoptionFilters();
   assert.equal(trumpable.hidden, false);
-  assert.deepEqual([...api.getRows()], [normal, trumpable]);
+  assert.equal(api.getAdoptionFilterResult(saved, '', [], state).hidden, false);
+  assert.deepEqual([...api.getRows()], [normal, trumpable, marked]);
 });
 
 test('updates the filtered-page progress display', () => {
@@ -7131,6 +7295,7 @@ test('a complete API scan paginates by offset, stops at total or page cap, dedup
     {
       id: '2',
       title: 'Another',
+      flags: ['Trumpable (bad audio)'],
       year: 2021,
       container: '',
       releaseGroup: ''
@@ -7178,6 +7343,7 @@ test('a complete API scan paginates by offset, stops at total or page cap, dedup
     assert.match(scan.rows[0], /taglist=animation/);
     assert.match(scan.rows[0], /tl_seeding/);
     assert.match(scan.rows[0], /tl_trumpable/);
+    assert.equal(scan.rowData[1].trumpable, true);
     assert.equal(scan.rowData[1].releaseGroup, '');
     assert.equal(scan.rowData[100].torrentId, '3');
     assert.equal(scan.rowData[100].releaseGroup, 'Fallback-Internal');

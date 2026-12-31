@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT - Adoption cross-seed finder
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.3.1
+// @version      0.3.2
 // @description  Scan and filter ANT adoption torrents, then find filename and file-list matches on other trackers.
 // @author       Audionut with additions from Surferosa
 // @match        https://anthelion.me/torrents.php?type=adoption*
@@ -903,7 +903,8 @@
     qui_ant_categories:
       'Categories applied when adding ANT torrents. Falls back to site qui categories when empty.',
     qui_ant_tags: 'Tags applied when adding ANT torrents. Falls back to site qui tags when empty.',
-    qui_skip_recheck: 'Only applies when adding ANT torrents, not other-site torrents.',
+    qui_skip_recheck:
+      'Only applies to manual ANT torrent submissions; automatic adoption follow-ups always verify files.',
     qui_cross_seed_followup_delay_seconds:
       'In automatic-adoption mode, wait this long before adding/checking the ANT torrent.',
     qui_auto_add_site_torrent:
@@ -6810,12 +6811,14 @@
     return { hash, file: new Blob([bytes], { type: 'application/x-bittorrent' }) };
   }
 
-  // Resolves true only after this exact torrent was seen checking files after the
-  // recheck request and then stopped at 100%. Never starts it on any other outcome.
+  // Resolves true only after this exact torrent is verified at 100% and stopped after the
+  // recheck request (either by observing checking files, or by transitioning from a stopped
+  // <100% download state before recheck to stoppedUP/pausedUP at 100% after recheck).
   async function recheckAntquiTorrent(config, hash, shouldContinue, report) {
     const startedAt = Date.now();
     let recheckedAt = 0;
     let sawChecking = false;
+    let sawPreRecheckIncomplete = false;
     let lookupFailures = 0;
     while (shouldContinue()) {
       // Sample quickly at startup so a short checking state is less likely to fall between polls.
@@ -6839,10 +6842,16 @@
           throw new Error('ANT torrent did not appear or finish its initial check in qui.');
         }
         if (!item) continue;
-        if (normalizeTorrentState(item.state).startsWith('checking')) {
+        const initialState = normalizeTorrentState(item.state);
+        if (initialState.startsWith('checking')) {
           report('Waiting for initial check to finish');
           continue;
         }
+        sawPreRecheckIncomplete =
+          /^(?:paused|stopped)dl$/.test(initialState) &&
+          Number.isFinite(item.progress) &&
+          item.raw?.progress != null &&
+          toPercent(item.progress) < 100;
         report('Stopping ANT torrent');
         if (!(await postquiTorrentAction(config, hash, shouldContinue, 'stop', 'pause'))) break;
         // Timed from the recheck request, so a slow POST response counts against both deadlines.
@@ -6856,7 +6865,8 @@
         throw new Error('Timed out waiting for the ANT recheck; the torrent was left stopped.');
       }
       if (!sawChecking && elapsedMs > qui_ANT_RECHECK_START_TIMEOUT_MS) {
-        // ponytail: qui serves a ~2s-old snapshot, so a check faster than that is missed and fails closed.
+        // ponytail: qui serves a ~2s-old snapshot; a fast recheck from an existing 100% copy
+        // (or one that finishes below 100%) may not show checking and fails closed.
         throw new Error('ANT recheck was not observed; the torrent was left stopped.');
       }
       if (!item) throw new Error('ANT torrent disappeared from qui during recheck.');
@@ -6870,10 +6880,16 @@
       }
       if (checkingFiles) {
         sawChecking = true;
-      } else if (sawChecking && /^(?:paused|stopped)(?:up|dl)$/.test(state)) {
+      } else if (/^(?:paused|stopped)(?:up|dl)$/.test(state)) {
         if (!Number.isFinite(item.progress) || item.raw.progress == null) continue;
-        if (toPercent(item.progress) !== 100) throw new Error('ANT recheck finished below 100%.');
-        return startVerifiedAntTorrent(config, hash, shouldContinue, report);
+        const percent = toPercent(item.progress);
+        if (sawChecking) {
+          if (percent !== 100) throw new Error('ANT recheck finished below 100%.');
+          return startVerifiedAntTorrent(config, hash, shouldContinue, report);
+        }
+        if (sawPreRecheckIncomplete && /^(?:paused|stopped)up$/.test(state) && percent === 100) {
+          return startVerifiedAntTorrent(config, hash, shouldContinue, report);
+        }
       }
     }
     return false;
@@ -6891,11 +6907,14 @@
         if (!shouldContinue()) return false;
         const item = await queryquiTorrent(config, hash);
         if (!shouldContinue()) return false;
-        if (Date.now() > deadline || !item || toPercent(item.progress) !== 100) {
+        if (!item || toPercent(item.progress) !== 100) {
           throw new Error('Could not confirm ANT startup at 100%.');
         }
         const state = normalizeTorrentState(item.state);
         if (isquiItemSeeding(item) || state === 'queuedup') return true;
+        if (Date.now() > deadline) {
+          throw new Error('Could not confirm ANT startup at 100%.');
+        }
         if (!['stoppedup', 'pausedup'].includes(state)) {
           throw new Error(`Unexpected ANT state after start: ${item.state}`);
         }
@@ -7338,7 +7357,7 @@
         throw new Error('Source torrent does not have the ANT root folder.');
     }
 
-    const config = { ...getAntquiConfig(savePath), stopped: true };
+    const config = { ...getAntquiConfig(savePath), skipRecheck: false, stopped: true };
     job.followUpStatus = 'adding';
     job.followUpSavePath = config.savePath;
     job.updatedAt = Date.now();

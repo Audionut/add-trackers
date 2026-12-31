@@ -1,6 +1,6 @@
 # ANT Adoption Finder Plus
 
-This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.1`.
+This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.2`.
 
 The userscript scans ANT adoption listings, builds a saved multi-page view, filters and sorts the collected rows, and searches enabled trackers using the ANT filename and any tracker-specific metadata they require. It can also send matching torrents to qui, monitor their progress, mark rows as Grabbed or Ignored, and optionally complete the ANT adoption flow.
 
@@ -26,7 +26,7 @@ Use this method when replacing `ant-adoption-finder.user.js` and you want to ret
 3. Do not delete or uninstall that installed script.
 4. Click inside the source editor, select all of the old source, and replace it with the complete contents of [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js).
 5. Save the same installed script entry, normally with `Ctrl+S` or the editor's Save command.
-6. Confirm that its metadata header now shows version `0.3.1`.
+6. Confirm that its metadata header now shows version `0.3.2`.
 7. Make sure only one enabled copy of **ANT - Adoption cross-seed finder** is installed.
 8. Refresh the ANT adoption page and open **Settings** to verify the retained values.
 
@@ -260,9 +260,9 @@ After an automatically added other-site torrent completes, the script:
 2. Runs the cross-seed follow-up. It inspects the completed source torrent's qBittorrent content path and file list, then submits the ANT torrent to qui at the matching file's containing directory. For a source folder containing the matching video, this is the folder itself rather than its parent save path, including when the folder also contains companion files such as `.idx` and `.sub`. The configured follow-up delay is the fallback deadline when a usable ANT item has not appeared first. Matching ANT items are found using the ANT tracker identity plus verified filename/file-list data; the torrent comment is not used.
 3. Rechecks the ANT torrent before adoption:
    - downloads the ANT `.torrent` once using the signed-in ANT browser session, computes its info hash and sends those same bytes to qui;
-   - adds the torrent to qui stopped (`paused` and `stopped` are both sent, for qBittorrent 4.x and 5.x);
+   - adds the torrent to qui stopped without `skip_checking` (`paused` and `stopped` are both sent, for qBittorrent 4.x and 5.x) so a new torrent begins at `stoppedDL`/`pausedDL` below 100%;
    - once that hash appears in qui and any initial check finishes, stops it (this also covers a copy that was already in the client) and forces a recheck;
-   - starts it (`start`, or `resume` on qBittorrent 4.x) only after observing `checkingUP` or `checkingDL` for that hash after the recheck request, followed by a stopped state at 100%. The initial `checkingResumeData` state does not count as file verification.
+   - starts it (`start`, or `resume` on qBittorrent 4.x) only after observing `checkingUP` or `checkingDL` for that hash after the recheck request followed by a stopped state at 100%, or after a stopped `<100%` pre-recheck state transitions to `stoppedUP`/`pausedUP` at 100% following the recheck request. The initial `checkingResumeData` state does not count as file verification.
    - confirms the same hash is seeding or queued for upload. If it still reports stopped at 100% across three polls, the script retries start once. Automatic adoption still requires seeding.
 4. Opens the matching ANT detail page when the follow-up ends, carrying the verified hash. Only one automatic-adoption detail page is handled at a time. Other completed jobs wait for the active page to finish or time out.
 5. On the opened ANT page, polls qui every 10 seconds for up to 60 seconds until the torrent with that exact hash is both 100% complete and seeding. Other ANT torrents with the same files are ignored. A missing, downloading, or incomplete torrent keeps polling rather than ending the page workflow.
@@ -280,7 +280,7 @@ The recheck fails closed. The script does not start the torrent, the row shows *
 
 A rejected or unanswered stop request means the torrent may still be running, for example a copy that was already in the client. Check its state in your client after any failure.
 
-qui serves a snapshot that can be about two seconds old, so a recheck that completes faster than that may not be seen and is treated as a failure. If you switch to manual mode during the follow-up, it sends no further requests and opens the page for manual adoption; check the torrent's state in your client. Keep the listing tab open until the follow-up finishes.
+qui serves a snapshot that can be about two seconds old, so a fast recheck on an existing 100% copy (or one that finishes below 100%) may not show a checking state and is treated as a failure. If you switch to manual mode during the follow-up, it sends no further requests and opens the page for manual adoption; check the torrent's state in your client. Keep the listing tab open until the follow-up finishes.
 
 Each automatic page has a maximum handling window of two minutes so a stalled page cannot block later completed jobs indefinitely. A timeout leaves the page open for manual handling and releases the next queued job.
 
@@ -338,21 +338,21 @@ On the first filtered-page load when the row-cache migration has not yet complet
 
 ### qui
 
-| Setting                                          |  Default | Meaning                                                                                                             |
-| ------------------------------------------------ | -------: | ------------------------------------------------------------------------------------------------------------------- |
-| qui Base URL                                     |    Empty | Accepts a direct `/api/v2`, `/proxy/<token>`, or compatible base qui URL.                                           |
-| qui Token                                        |    Empty | Token used by the configured qui endpoint.                                                                          |
-| Default qui save path                            |    Empty | Save path for submitted site torrents and fallback ANT submissions.                                                 |
-| Site qui categories/tags                         |    Empty | Metadata applied to other-site submissions.                                                                         |
-| qui instance_id                                  |    Empty | Optional client instance selector.                                                                                  |
-| qui search result limit                          |    `300` | Maximum result count inspected during searches.                                                                     |
-| ANT qui categories/tags                          |    Empty | Metadata for ANT submissions; falls back to the site values.                                                        |
-| ANT qui skip checking                            |  Enabled | Sends the skip-recheck option only for ANT submissions. The automatic follow-up always forces a recheck afterwards. |
-| qui cross-seed follow-up delay seconds           |     `60` | Maximum wait before the automatic follow-up falls back to submitting the ANT torrent.                               |
-| Auto add best site torrent to qui                | Disabled | Automatically selects and submits the highest-seeded eligible match.                                                |
-| Auto qui minimum seeders                         |      `1` | Minimum seeders required for automatic site-torrent selection.                                                      |
-| Auto-ignore rows with no eligible auto-qui match | Disabled | Saves safe, fully searched no-match/ineligible rows as Ignored.                                                     |
-| Automatically trigger ANT adoption               | Disabled | Enables serialized ANT submission, qui polling, confirmation, and adoption clicking.                                |
+| Setting                                          |  Default | Meaning                                                                                                                          |
+| ------------------------------------------------ | -------: | -------------------------------------------------------------------------------------------------------------------------------- |
+| qui Base URL                                     |    Empty | Accepts a direct `/api/v2`, `/proxy/<token>`, or compatible base qui URL.                                                        |
+| qui Token                                        |    Empty | Token used by the configured qui endpoint.                                                                                       |
+| Default qui save path                            |    Empty | Save path for submitted site torrents and fallback ANT submissions.                                                              |
+| Site qui categories/tags                         |    Empty | Metadata applied to other-site submissions.                                                                                      |
+| qui instance_id                                  |    Empty | Optional client instance selector.                                                                                               |
+| qui search result limit                          |    `300` | Maximum result count inspected during searches.                                                                                  |
+| ANT qui categories/tags                          |    Empty | Metadata for ANT submissions; falls back to the site values.                                                                     |
+| ANT qui skip checking                            |  Enabled | Sends the skip-recheck option only for manual ANT submissions; automatic follow-ups always verify files without `skip_checking`. |
+| qui cross-seed follow-up delay seconds           |     `60` | Maximum wait before the automatic follow-up falls back to submitting the ANT torrent.                                            |
+| Auto add best site torrent to qui                | Disabled | Automatically selects and submits the highest-seeded eligible match.                                                             |
+| Auto qui minimum seeders                         |      `1` | Minimum seeders required for automatic site-torrent selection.                                                                   |
+| Auto-ignore rows with no eligible auto-qui match | Disabled | Saves safe, fully searched no-match/ineligible rows as Ignored.                                                                  |
+| Automatically trigger ANT adoption               | Disabled | Enables serialized ANT submission, qui polling, confirmation, and adoption clicking.                                             |
 
 ### Trackers
 
