@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         ANT - Adoption cross-seed finder
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.3.2
-// @description  Scan and filter ANT adoption torrents, then find filename and file-list matches on other trackers.
+// @version      0.3.3
+// @description  Scan and filter ANT adoption and resurrection torrents, then find filename and file-list matches on other trackers.
 // @author       Audionut with additions from Surferosa
 // @match        https://anthelion.me/torrents.php?type=adoption*
+// @match        https://anthelion.me/torrents.php?type=dead*
 // @match        https://anthelion.me/torrents.php?id=*
 // @icon         https://anthelion.me/favicon.ico
 // @downloadURL  https://github.com/Audionut/add-trackers/raw/main/ant-adoption-finder.user.js
@@ -13,6 +14,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_deleteValues
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
 // @grant        GM_openInTab
@@ -21,6 +23,9 @@
 // @connect      passthepopcorn.me
 // @connect      beyond-hd.me
 // @connect      hdbits.org
+// @connect      avistaz.to
+// @connect      cinemaz.to
+// @connect      privatehd.to
 // @connect      aura4k.net
 // @connect      aither.cc
 // @connect      blutopia.cc
@@ -75,10 +80,16 @@
   const FILTERED_SCAN_VERSION = 2;
   const RELEASE_GROUP_VERSION = 2;
   const FILTERED_SCAN_STORAGE_KEY = `${SCRIPT_PREFIX}:filtered-scan-v2`;
+  const RESURRECTION_FILTERED_SCAN_STORAGE_KEY = `${SCRIPT_PREFIX}:resurrection-filtered-scan-v2`;
+  const RESURRECTION_FILTERS_STORAGE_KEY = `${SCRIPT_PREFIX}:resurrection-filters-v1`;
   const FILTERED_SCAN_STORAGE_PREFIX = `${SCRIPT_PREFIX}:filtered-scan`;
   const LEGACY_FILTERED_SCAN_STORAGE_KEYS = [`${SCRIPT_PREFIX}:filtered-scan-v1`];
   const RELEASE_GROUP_CATALOG_PREFIX = `${SCRIPT_PREFIX}:release-group-catalog:`;
   const RELEASE_GROUP_SELECTION_STORAGE_KEY = `${SCRIPT_PREFIX}:release-group-selection`;
+  const ROW_PROCESSING_LOCK_STORAGE_KEY = `${SCRIPT_PREFIX}:row-processing-lock-v1`;
+  const ROW_PROCESSING_LOCK_LEASE_MS = 10 * 60 * 1000;
+  const ROW_PROCESSING_LOCK_RENEW_INTERVAL_MS = 30 * 1000;
+  const ROW_PROCESSING_LOCK_POLL_MS = 2000;
   const FILTERED_VIEW_PARAM = 'ant_adoption_filtered';
   const ADOPTION_READY_PARAM = 'ant_adoption_ready';
   const ADOPTION_READY_TOKEN_PARAM = 'ant_adoption_token';
@@ -87,9 +98,12 @@
   const ADOPTION_READY_TOKEN_TTL_MS = 15 * 60 * 1000;
   const ADOPTION_READY_FLOW_STORAGE_KEY = `${SCRIPT_PREFIX}:adoption-ready-flow-v1`;
   const ADOPTION_READY_FLOW_LOCK_NAME = `${SCRIPT_PREFIX}:adoption-ready-flow-lock-v1`;
+  const ADOPTION_READY_OUTCOMES_STORAGE_KEY = `${SCRIPT_PREFIX}:adoption-ready-outcomes-v1`;
+  const ADOPTION_READY_OUTCOME_TTL_MS = 24 * 60 * 60 * 1000;
   const BOUNTY_GIB_COLUMN_CLASS = 'ant-adoption-bounty-gib';
   const ESTIMATED_ORBS_GIB_COLUMN_CLASS = 'ant-adoption-estimated-orbs-gib';
   const BOUNTY_GIB_LABEL = 'Bounty / GiB';
+  const REWARD_GIB_LABEL = 'Reward / GiB';
   const ESTIMATED_ORBS_GIB_LABEL = 'Est. Orbs / GiB';
   const ADOPTION_SORT_FIELDS = [
     BOUNTY_GIB_LABEL,
@@ -98,6 +112,14 @@
     'Size',
     'Torrent',
     'Listing Time',
+    'Scan order'
+  ];
+  const RESURRECTION_SORT_FIELDS = [
+    REWARD_GIB_LABEL,
+    'Reward',
+    'Size',
+    'Torrent',
+    'Dead Since',
     'Scan order'
   ];
   const ACTION_COLUMN_CLASS = 'ant-adoption-action';
@@ -126,6 +148,9 @@
     [90, 125000],
     [30, 62500]
   ];
+  const RESURRECTION_REWARD_AMOUNTS = REVIVAL_BONUS_TIERS.map(([, orbs]) => orbs).toSorted(
+    (left, right) => left - right
+  );
   const ADOPTION_READY_QUI_POLL_INTERVAL_MS = 10000;
   const ADOPTION_READY_QUI_POLL_DURATION_MS = 60000;
   const ADOPTION_READY_HANDLING_TIMEOUT_MS = 2 * 60 * 1000;
@@ -147,7 +172,7 @@
 
   const RELEASE_GROUP_FILTER = 'Release group';
   const RELEASE_GROUP_MARKER =
-    /^(?:trumpable|internal)$|(?<withDetails>pollination|double\s+seed)/i;
+    /^(?:trumpable|internal)$|(?<withDetails>pollination|double\s+seed|freeleech)/i;
   const EXCLUSION_OPTIONS = {
     Source: ['BluRay', 'WEB', 'DVD', 'HDDVD', 'LaserDisc', 'HDTV', 'TV', 'VHS', 'Unknown', 'Other'],
     Extension: [...VIDEO_EXTENSIONS].map((extension) => extension.toUpperCase()).concat('None'),
@@ -278,7 +303,14 @@
       type: 'text',
       default: '',
       tooltip:
-        'Anthelion API key with Search access (requires two-factor authentication on ANT). Used for adoption scans.'
+        'Anthelion API key with Search access for adoption scans and User access for adoption target mode (requires two-factor authentication on ANT).'
+    },
+    ant_user_id: {
+      label: 'ANT user ID',
+      type: 'text',
+      default: '',
+      tooltip:
+        'Numeric Anthelion user ID. Required with an ANT API key that has User access when Process until adoption count reached is enabled.'
     },
     scan_page_count: {
       label: 'Adoption pages to scan',
@@ -447,6 +479,20 @@
       default: 0,
       tooltip: '0 means process every uncached eligible row on the page.'
     },
+    use_adoption_target: {
+      label: 'Process until adoption count reached',
+      type: 'checkbox',
+      default: false,
+      tooltip:
+        'Check your ANT Adoptions count via the User API and stop processing rows once current adoptions plus in-progress submissions will reach the target.'
+    },
+    target_adoption_count: {
+      label: 'Target adoption count',
+      type: 'unsigned int',
+      default: 0,
+      tooltip:
+        'Total ANT Adoptions count to reach when Process until adoption count reached is enabled.'
+    },
     use_cache: {
       label: 'Cache all lookup results',
       type: 'checkbox',
@@ -474,7 +520,7 @@
       type: 'checkbox',
       default: false,
       tooltip:
-        'Log capped row, cache, qui, ANT, and tracker lookup details. Lifecycle timings are always logged separately.'
+        'Log lifecycle timings, warnings, errors, and capped row, cache, qui, ANT, and tracker lookup details to the browser console.'
     },
     tracker_scope: {
       label: 'Tracker processing scope',
@@ -485,6 +531,9 @@
         'PTP',
         'BHD',
         'HDB',
+        'AvistaZ',
+        'CinemaZ',
+        'PHD',
         'A4K',
         'Aither',
         'BLU',
@@ -623,6 +672,36 @@
     hdb: { label: 'HDBits', type: 'checkbox', default: false },
     hdb_user: { label: 'HDBits USER NAME', type: 'text', default: '' },
     hdb_pass: { label: 'HDBits PASS KEY', type: 'text', default: '' },
+    avistaz: { label: 'AvistaZ', type: 'checkbox', default: false },
+    avistaz_user: { label: 'AvistaZ Username', type: 'text', default: '' },
+    avistaz_pass: { label: 'AvistaZ Password', type: 'text', default: '' },
+    avistaz_pid: { label: 'AvistaZ PID', type: 'text', default: '' },
+    avistaz_token: {
+      label: 'AvistaZ API TOKEN',
+      type: 'text',
+      default: '',
+      tooltip: 'Auto-populated from username, password, and PID when left blank.'
+    },
+    cinemaz: { label: 'CinemaZ', type: 'checkbox', default: false },
+    cinemaz_user: { label: 'CinemaZ Username', type: 'text', default: '' },
+    cinemaz_pass: { label: 'CinemaZ Password', type: 'text', default: '' },
+    cinemaz_pid: { label: 'CinemaZ PID', type: 'text', default: '' },
+    cinemaz_token: {
+      label: 'CinemaZ API TOKEN',
+      type: 'text',
+      default: '',
+      tooltip: 'Auto-populated from username, password, and PID when left blank.'
+    },
+    phd: { label: 'PrivateHD', type: 'checkbox', default: false },
+    phd_user: { label: 'PrivateHD Username', type: 'text', default: '' },
+    phd_pass: { label: 'PrivateHD Password', type: 'text', default: '' },
+    phd_pid: { label: 'PrivateHD PID', type: 'text', default: '' },
+    phd_token: {
+      label: 'PrivateHD API TOKEN',
+      type: 'text',
+      default: '',
+      tooltip: 'Auto-populated from username, password, and PID when left blank.'
+    },
     a4k: { label: 'Aura4K', type: 'checkbox', default: false },
     a4k_api: { label: 'Aura4K API TOKEN', type: 'text', default: '' },
     aither: { label: 'Aither', type: 'checkbox', default: false },
@@ -696,8 +775,11 @@
   };
 
   const SENSITIVE_CONFIG_FIELDS = new Set(
-    Object.keys(fields).filter((field) => /(^|_)(api|key|token|pass|rss|user)(_|$)/i.test(field))
+    Object.keys(fields).filter((field) =>
+      /(^|_)(api|key|token|pass|rss|user|pid)(_|$)/i.test(field)
+    )
   );
+  SENSITIVE_CONFIG_FIELDS.delete('ant_user_id');
   SENSITIVE_CONFIG_FIELDS.add('qui_base_url');
   const TRACKER_CONFIG_FIELDS = new Set([
     'ptp',
@@ -709,6 +791,21 @@
     'hdb',
     'hdb_user',
     'hdb_pass',
+    'avistaz',
+    'avistaz_user',
+    'avistaz_pass',
+    'avistaz_pid',
+    'avistaz_token',
+    'cinemaz',
+    'cinemaz_user',
+    'cinemaz_pass',
+    'cinemaz_pid',
+    'cinemaz_token',
+    'phd',
+    'phd_user',
+    'phd_pass',
+    'phd_pid',
+    'phd_token',
     'a4k',
     'a4k_api',
     'aither',
@@ -780,38 +877,117 @@
     'yus',
     'yus_api'
   ]);
-  const ANT_qui_CONFIG_FIELDS = new Set(['qui_ant_categories', 'qui_ant_tags', 'qui_skip_recheck']);
-  const ADOPTION_FILTER_CONFIG_FIELDS = new Set([
-    'ant_api_key',
-    'scan_page_count',
-    'scan_delay_seconds',
-    'minimum_bounty_per_gib',
-    'use_estimated_orbs_per_gib',
-    'minimum_bounty',
-    'minimum_combined_orbs',
-    'maximum_size_gib',
-    'excluded_formats',
-    'exclusion_groups',
-    'hide_below_bounty_threshold',
-    'hide_below_minimum_bounty',
-    'hide_above_maximum_size',
-    'hide_excluded_formats',
-    'combine_media_filters',
-    'hide_ignored_rows',
-    'hide_grabbed_rows',
-    'hide_not_enough_orbs_rows',
-    'hide_already_adopted_rows',
-    'show_only_grabbed_rows',
-    'default_sort_field',
-    'default_sort_direction',
-    'skip_trumpable',
-    'skip_seeded_torrents',
-    'stop_at_adoption_limit',
-    'show_row_processing_buttons',
-    'seeding_filter',
-    'clear_adoption_actions',
-    'clear_filtered_scan'
-  ]);
+  const SETTINGS_PANEL_SECTIONS = [
+    {
+      column: 'filter',
+      title: 'ANT Account & Scanning',
+      description: 'Required for adoption scans and adoption target mode.',
+      fields: ['ant_api_key', 'ant_user_id', 'scan_page_count']
+    },
+    {
+      column: 'filter',
+      title: 'Bounty & Size Filters',
+      description: 'Default Orbs and size thresholds for the filtered scan view.',
+      fields: [
+        'minimum_bounty_per_gib',
+        'hide_below_bounty_threshold',
+        'minimum_bounty',
+        'hide_below_minimum_bounty',
+        'minimum_combined_orbs',
+        'maximum_size_gib',
+        'hide_above_maximum_size'
+      ]
+    },
+    {
+      column: 'filter',
+      title: 'Media, Sorting & Skip Defaults',
+      description: 'Default format filters, sort order, and quick skip rules.',
+      fields: [
+        'hide_excluded_formats',
+        'excluded_formats',
+        'skip_trumpable',
+        'skip_seeded_torrents',
+        'default_sort_field',
+        'default_sort_direction',
+        'seeding_filter'
+      ]
+    },
+    {
+      column: 'filter',
+      title: 'Advanced Scanning, Filters & Saved Data',
+      description:
+        'API pacing, revival-bonus estimation, exclusion groups, row-visibility defaults, and saved scan/action resets.',
+      advanced: true,
+      fields: [
+        'scan_delay_seconds',
+        'use_estimated_orbs_per_gib',
+        'combine_media_filters',
+        'exclusion_groups',
+        'hide_ignored_rows',
+        'hide_grabbed_rows',
+        'hide_not_enough_orbs_rows',
+        'hide_already_adopted_rows',
+        'show_only_grabbed_rows',
+        'show_row_processing_buttons',
+        'clear_adoption_actions',
+        'clear_filtered_scan'
+      ]
+    },
+    {
+      column: 'main',
+      title: 'Row Processing & Adoption Target',
+      description: 'Control batch size and target adoption count.',
+      fields: ['row_limit', 'use_adoption_target', 'target_adoption_count']
+    },
+    {
+      column: 'main',
+      title: 'qui Connection',
+      description: 'Optional qui proxy details, default save path, categories, and tags.',
+      fields: [
+        'qui_base_url',
+        'qui_token',
+        'qui_save_path',
+        'qui_categories',
+        'qui_tags',
+        'qui_ant_categories',
+        'qui_ant_tags'
+      ]
+    },
+    {
+      column: 'main',
+      title: 'Automatic Grabbing & Adoption',
+      description: 'Optional hands-free torrent grabbing and automatic ANT adoption.',
+      fields: [
+        'qui_auto_add_site_torrent',
+        'qui_auto_add_min_seeders',
+        'qui_auto_ignore_ungrabbed',
+        'qui_auto_trigger_adoption'
+      ]
+    },
+    {
+      column: 'main',
+      title: 'Advanced Processing, Cache & qui',
+      description:
+        'Processing limits, row pacing, tracker scope, qui tuning, caching behavior, cache resets, and debug logging.',
+      advanced: true,
+      fallback: true,
+      fields: [
+        'stop_at_adoption_limit',
+        'row_delay_seconds',
+        'tracker_scope',
+        'qui_instance_id',
+        'qui_limit',
+        'qui_skip_recheck',
+        'qui_cross_seed_followup_delay_seconds',
+        'use_cache',
+        'load_cache_status_on_page_load',
+        'refresh_tracker_cache',
+        'clean_site_lookup_cache',
+        'clean_ant_cache',
+        'debug_logging'
+      ]
+    }
+  ];
   const ADOPTION_FILTER_STATE_FIELDS = {
     minimumBountyPerGib: 'minimum_bounty_per_gib',
     useEstimatedOrbsPerGib: 'use_estimated_orbs_per_gib',
@@ -840,7 +1016,9 @@
   };
   const CONFIG_HELP_TEXT = {
     ant_api_key:
-      'Anthelion API key with Search access (requires two-factor authentication on ANT). Saved values are hidden when the settings panel opens.',
+      'Anthelion API key with Search access for scans and User access for adoption target mode (requires two-factor authentication on ANT). Saved values are hidden when the settings panel opens.',
+    ant_user_id:
+      'Numeric Anthelion user ID used with the User API to check your current Adoptions count.',
     scan_page_count: `Fetch up to this many ANT adoption API pages of ${ANT_ADOPTION_API_LIMIT} results each (offset pagination). The hard limit is ${MAX_SCAN_PAGES}.`,
     scan_delay_seconds: `Seconds between ANT adoption API requests. The minimum is ${ANT_API_INTERVAL_MIN_SECONDS}.`,
     minimum_bounty_per_gib:
@@ -882,6 +1060,10 @@
     row_delay_seconds:
       'Pause after tracker processing. Minimum 30 seconds. Rows skipped after checking ANT wait five seconds.',
     row_limit: 'Limit how many uncached eligible rows one button press processes.',
+    use_adoption_target:
+      'Replaces the row limit with target adoption mode: checks your ANT Adoptions count and stops processing rows once current adoptions plus in-progress submissions will reach Target adoption count.',
+    target_adoption_count:
+      'Total ANT Adoptions count to reach when Process until adoption count reached is enabled.',
     use_cache:
       'Store ANT metadata, tracker results, qui results, and row completion state locally.',
     load_cache_status_on_page_load:
@@ -889,7 +1071,7 @@
     clean_site_lookup_cache: 'Clears tracker/qui lookup results and row-complete markers.',
     clean_ant_cache: 'Clears cached ANT detail-page metadata and legacy filename cache.',
     debug_logging:
-      'Prints capped request, cache, qui, and matching details. Lifecycle timings are always logged separately.',
+      'Controls all script console logging, including lifecycle timings, warnings, errors, and capped request, cache, qui, and matching details.',
     tracker_scope: 'Restrict this run to one tracker, or use every enabled tracker.',
     refresh_tracker_cache:
       'Re-query the current tracker scope even when cached results already exist.',
@@ -919,6 +1101,9 @@
     ptp: ['ptp_api_user', 'ptp_api_key'],
     bhd: ['bhd_api', 'bhd_rss'],
     hdb: ['hdb_user', 'hdb_pass'],
+    avistaz: ['avistaz_user', 'avistaz_pass', 'avistaz_pid', 'avistaz_token'],
+    cinemaz: ['cinemaz_user', 'cinemaz_pass', 'cinemaz_pid', 'cinemaz_token'],
+    phd: ['phd_user', 'phd_pass', 'phd_pid', 'phd_token'],
     a4k: ['a4k_api'],
     aither: ['aither_api'],
     blu: ['blu_api'],
@@ -972,7 +1157,7 @@
     style.boxShadow = '0 18px 60px rgba(0, 0, 0, 0.45)';
   }
 
-  function createSettingsColumn(doc, className, title) {
+  function createSettingsColumn(doc, className, title, description = '') {
     const column = doc.createElement('div');
     column.className = `ant-config-column ${className}`;
 
@@ -980,7 +1165,52 @@
     heading.className = 'ant-config-column-heading';
     heading.textContent = title;
     column.appendChild(heading);
+
+    if (description) {
+      const desc = doc.createElement('div');
+      desc.className = 'ant-config-column-desc';
+      desc.textContent = description;
+      column.appendChild(desc);
+    }
     return column;
+  }
+
+  function createSettingsSection(doc, section) {
+    if (section.advanced) {
+      const details = doc.createElement('details');
+      details.className = 'ant-config-section ant-config-advanced';
+      const summary = doc.createElement('summary');
+      summary.className = 'ant-config-advanced-summary';
+      summary.textContent = section.title;
+      details.appendChild(summary);
+      if (section.description) {
+        const desc = doc.createElement('div');
+        desc.className = 'ant-config-section-desc';
+        desc.textContent = section.description;
+        details.appendChild(desc);
+      }
+      const body = doc.createElement('div');
+      body.className = 'ant-config-section-body';
+      details.appendChild(body);
+      return { root: details, body };
+    }
+
+    const container = doc.createElement('div');
+    container.className = 'ant-config-section';
+    const heading = doc.createElement('div');
+    heading.className = 'ant-config-section-heading';
+    heading.textContent = section.title;
+    container.appendChild(heading);
+    if (section.description) {
+      const desc = doc.createElement('div');
+      desc.className = 'ant-config-section-desc';
+      desc.textContent = section.description;
+      container.appendChild(desc);
+    }
+    const body = doc.createElement('div');
+    body.className = 'ant-config-section-body';
+    container.appendChild(body);
+    return { root: container, body };
   }
 
   function arrangeSettingsPanel(doc) {
@@ -990,15 +1220,25 @@
     const buttons = doc.querySelector('#ANTAdoptionFilenameCrossSeedConfig_buttons_holder');
     const columns = doc.createElement('div');
     columns.className = 'ant-config-columns';
-    const mainColumn = createSettingsColumn(doc, 'ant-config-main-column', 'General');
     const filterColumn = createSettingsColumn(
       doc,
       'ant-config-filter-column',
-      'Adoption scanning and filters'
+      'ANT & Filters',
+      'Connect your ANT account and choose default scan and filter rules.'
     );
-    const quiColumn = createSettingsColumn(doc, 'ant-config-qui-column', 'Base qui settings');
-    const antquiColumn = createSettingsColumn(doc, 'ant-config-ant-qui-column', 'ANT qui');
-    const trackerColumn = createSettingsColumn(doc, 'ant-config-tracker-column', 'Trackers');
+    const mainColumn = createSettingsColumn(
+      doc,
+      'ant-config-main-column',
+      'Processing & qui',
+      'Set how rows are processed and configure optional qui automation.'
+    );
+    const trackerColumn = createSettingsColumn(
+      doc,
+      'ant-config-tracker-column',
+      'Trackers',
+      'Enable the trackers you belong to and enter their API credentials.'
+    );
+    const columnMap = { filter: filterColumn, main: mainColumn, tracker: trackerColumn };
     columns.append(filterColumn, mainColumn, trackerColumn);
 
     if (buttons?.parentNode === root) {
@@ -1007,24 +1247,34 @@
       root.appendChild(columns);
     }
 
+    const placed = new Set();
+    let fallbackBody = mainColumn;
+    for (const section of SETTINGS_PANEL_SECTIONS) {
+      const { root: sectionNode, body } = createSettingsSection(doc, section);
+      columnMap[section.column].appendChild(sectionNode);
+      if (section.fallback) fallbackBody = body;
+      for (const field of section.fields) {
+        const wrapper = GM_config.fields[field]?.wrapper;
+        if (!wrapper) continue;
+        wrapper.dataset.configField = field;
+        wrapper.classList.toggle('ant-config-checkbox-field', fields[field]?.type === 'checkbox');
+        body.appendChild(wrapper);
+        placed.add(field);
+      }
+    }
+
     for (const field of Object.keys(fields)) {
+      if (placed.has(field)) continue;
       const wrapper = GM_config.fields[field]?.wrapper;
       if (!wrapper) continue;
       wrapper.dataset.configField = field;
       wrapper.classList.toggle('ant-config-checkbox-field', fields[field]?.type === 'checkbox');
       if (TRACKER_CONFIG_FIELDS.has(field)) {
         trackerColumn.appendChild(wrapper);
-      } else if (ADOPTION_FILTER_CONFIG_FIELDS.has(field)) {
-        filterColumn.appendChild(wrapper);
-      } else if (ANT_qui_CONFIG_FIELDS.has(field)) {
-        antquiColumn.appendChild(wrapper);
-      } else if (field.startsWith('qui_')) {
-        quiColumn.appendChild(wrapper);
       } else {
-        mainColumn.appendChild(wrapper);
+        fallbackBody.appendChild(wrapper);
       }
     }
-    mainColumn.append(quiColumn, antquiColumn);
   }
 
   function addSettingsHelperText() {
@@ -1216,48 +1466,113 @@
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .config_header {
+        border-bottom: 2px solid rgba(242, 219, 131, 0.35);
         color: #f2db83;
-        font-size: 20px;
+        font-size: 22px;
         font-weight: 700;
-        margin: 0 0 8px;
-        padding-bottom: 0;
+        margin: 0 0 16px;
+        padding-bottom: 10px;
         text-align: left;
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .ant-config-columns {
+        align-items: start;
         display: grid;
-        gap: 18px;
+        gap: 20px;
         grid-template-columns: repeat(3, minmax(0, 1fr));
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .ant-config-column {
         background: #383838;
         border: 1px solid #555;
-        border-radius: 6px;
+        border-radius: 8px;
         min-width: 0;
-        padding: 12px;
-      }
-
-      #ANTAdoptionFilenameCrossSeedConfig .ant-config-main-column > .ant-config-column {
-        margin-top: 12px;
+        padding: 16px;
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .ant-config-column-heading {
+        border-bottom: 2px solid rgba(242, 219, 131, 0.35);
         color: #f2db83;
+        font-size: 18px;
+        font-weight: 700;
+        margin: 0 0 6px;
+        padding-bottom: 8px;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-column-desc {
+        color: #c6c6c6;
+        font-size: 12px;
+        line-height: 1.35;
+        margin: 0 0 14px;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-section {
+        border-top: 2px solid rgba(255, 255, 255, 0.14);
+        margin-top: 18px;
+        padding-top: 14px;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig
+        .ant-config-column-desc
+        + .ant-config-section:not(.ant-config-advanced) {
+        border-top: 0;
+        margin-top: 4px;
+        padding-top: 0;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-section-heading {
+        color: #f5e6a8;
         font-size: 15px;
         font-weight: 700;
-        margin: 0 0 8px;
+        margin: 0 0 4px;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-section-desc {
+        color: #b8b8b8;
+        font-size: 11.5px;
+        line-height: 1.35;
+        margin: 0 0 10px;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-advanced {
+        background: #2f2f2f;
+        border: 1px solid #555;
+        border-radius: 6px;
+        margin-top: 18px;
+        padding: 10px 12px;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-advanced-summary {
+        color: #f2db83;
+        cursor: pointer;
+        font-size: 14px;
+        font-weight: 700;
+        list-style-position: outside;
+        margin-left: 14px;
+        padding: 2px 0;
+        user-select: none;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-advanced[open] .ant-config-advanced-summary {
+        border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+        margin-bottom: 8px;
+        padding-bottom: 8px;
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .config_var {
         align-items: start;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
         display: grid;
         gap: 5px;
         grid-template-columns: minmax(0, 1fr);
         margin: 0;
-        padding: 6px 0;
+        padding: 8px 0;
         text-align: left;
+      }
+
+      #ANTAdoptionFilenameCrossSeedConfig .ant-config-section-body > .config_var:last-child {
+        border-bottom: 0;
+        padding-bottom: 2px;
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .config_var[hidden] {
@@ -1298,16 +1613,16 @@
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .field_label {
-        color: #eee;
-        font-size: 12px;
+        color: #f0f0f0;
+        font-size: 13px;
         font-weight: 600;
-        line-height: 1.25;
+        line-height: 1.3;
       }
 
       #ANTAdoptionFilenameCrossSeedConfig .ant-config-helper {
         color: #b8b8b8;
-        font-size: 11px;
-        line-height: 1.3;
+        font-size: 11.5px;
+        line-height: 1.35;
         margin-top: -1px;
       }
 
@@ -1394,7 +1709,7 @@
         setupTrackerCredentialVisibility();
       },
       save: function () {
-        setTimeout(() => {
+        scheduleTimer(() => {
           maskSensitiveConfigFields(this.frame?.ownerDocument || document);
           refreshAdoptionViewFromSettings();
         }, 0);
@@ -1405,6 +1720,12 @@
   normalizeMediaFilterSetting();
 
   GM_registerMenuCommand('ANT adoption finder plus settings', () => GM_config.open());
+
+  const avistazTrackers = [
+    { key: 'avistaz', site: 'AvistaZ', baseUrl: 'https://avistaz.to' },
+    { key: 'cinemaz', site: 'CinemaZ', baseUrl: 'https://cinemaz.to' },
+    { key: 'phd', site: 'PHD', baseUrl: 'https://privatehd.to' }
+  ];
 
   const unit3dTrackers = [
     { key: 'a4k', site: 'A4K', baseUrl: 'https://aura4k.net' },
@@ -1453,6 +1774,9 @@
     PTP: 'https://passthepopcorn.me/favicon.ico',
     BHD: 'https://beyond-hd.me/favicon.ico',
     HDB: 'https://hdbits.org/favicon.ico',
+    AvistaZ: 'https://avistaz.to/favicon.ico',
+    CinemaZ: 'https://cinemaz.to/favicon.ico',
+    PHD: 'https://privatehd.to/favicon.ico',
     A4K: 'https://aura4k.net/favicon.ico',
     Aither: 'https://aither.cc/favicon.ico',
     BLU: 'https://blutopia.cc/favicon.ico',
@@ -1496,6 +1820,8 @@
   let quiAddPollInFlight = false;
   let adoptionScanRunning = false;
   let rowProcessingRunning = false;
+  let cancelRowProcessingLockWait = null;
+  let filteredScanCachedKey = null;
   let filteredScanCachedRaw;
   let filteredScanCachedValue = null;
   let filteredScanLegacyCacheChecked = false;
@@ -1522,6 +1848,7 @@
     'moving'
   ]);
   const refreshedRowKeys = new Set();
+  const trackerResultIndexMemo = new Map();
   const iconDataUrlPromises = new Map();
   const debugLogCounts = new Map();
   let lifecycleLogStartedAt = null;
@@ -1540,8 +1867,53 @@
       .replace(/\/+$/, '');
   }
 
+  function scheduleTimer(callback, ms) {
+    const duration = Math.max(0, Number(ms) || 0);
+    let settled = false;
+    let timerId = null;
+    let frameId = null;
+    const deadline = Date.now() + duration;
+    const clear = () => {
+      if (timerId !== null && typeof clearTimeout === 'function') {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (frameId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(frameId);
+        frameId = null;
+      }
+    };
+    const run = (viaFallback = false) => {
+      if (settled) return undefined;
+      settled = true;
+      clear();
+      if (viaFallback) {
+        debugLog('timer resolved via animationFrame fallback', { duration });
+      }
+      return callback();
+    };
+    timerId = setTimeout(() => run(false), duration);
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      const poll = () => {
+        if (settled) return;
+        if (Date.now() >= deadline) {
+          run(true);
+          return;
+        }
+        frameId = globalThis.requestAnimationFrame(poll);
+      };
+      frameId = globalThis.requestAnimationFrame(poll);
+    }
+    return () => {
+      settled = true;
+      clear();
+    };
+  }
+
   function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return new Promise((resolve) => {
+      scheduleTimer(resolve, ms);
+    });
   }
 
   async function sleepWithButtonCountdown(ms, button, progressText, shouldContinue = () => true) {
@@ -1559,7 +1931,7 @@
 
   async function retryRowAfterError(error, entry, index, total, trackers, refreshCache, button) {
     debugLog('row processing retry scheduled', { index, total, error });
-    console.warn('ANT adoption row processing failed; retrying once:', error);
+    debugConsole('warn', 'ANT adoption row processing failed; retrying once:', error);
     setRowState(entry.row, `retrying after error: ${error.message || error}`, 'working');
     const shouldRetry = await sleepWithButtonCountdown(
       5000,
@@ -1604,6 +1976,11 @@
     return Boolean(GM_config.get('debug_logging'));
   }
 
+  function debugConsole(method, ...args) {
+    if (!isDebugEnabled()) return;
+    console[method](...args);
+  }
+
   function performanceNow() {
     return globalThis.performance?.now?.() ?? Date.now();
   }
@@ -1613,6 +1990,7 @@
   }
 
   function lifecycleLog(message, details = null) {
+    if (!isDebugEnabled()) return;
     const now = performanceNow();
     lifecycleLogStartedAt ??= now;
     lifecycleLastLogAt ??= now;
@@ -1629,7 +2007,7 @@
   }
 
   function scheduleAdoptionFilterPresentationLog(startedAt, details) {
-    if (typeof globalThis.requestAnimationFrame !== 'function') return;
+    if (!isDebugEnabled() || typeof globalThis.requestAnimationFrame !== 'function') return;
     adoptionFilterPresentationSequence += 1;
     const updateId = adoptionFilterPresentationSequence;
     globalThis.requestAnimationFrame(() => {
@@ -1645,9 +2023,13 @@
 
   function redactDebugUrl(value) {
     return String(value || '')
-      .replace(/([?&](?:api_?key|api_token|passkey|authkey|torrent_pass)=)[^&#]*/gi, '$1[redacted]')
+      .replace(
+        /([?&](?:api_?key|api_token|passkey|authkey|torrent_pass|pid)=)[^&#]*/gi,
+        '$1[redacted]'
+      )
       .replace(/(\/proxy\/)[^/?#]+/gi, '$1[redacted]')
       .replace(/(\/api\/proxy\/)[^/?#]+/gi, '$1[redacted]')
+      .replace(/(\/rss\/download\/)[^/?#]+/gi, '$1[redacted]')
       .replace(/(\/api\/torrents\/)([^/?#]+)/gi, (match, prefix, segment) =>
         segment.toLowerCase() === 'filter' ? match : `${prefix}[redacted]`
       );
@@ -1677,7 +2059,7 @@
     if (value === null || value === undefined) return value;
     if (
       typeof value === 'string' &&
-      /api(?:Key|Token)?|api_key|apikey|token|pass|rss|auth/i.test(key)
+      /api(?:Key|Token)?|api_key|apikey|token|pass|rss|auth|(?:^|_)pid(?:$|_)/i.test(key)
     ) {
       return value ? '[redacted]' : value;
     }
@@ -1802,6 +2184,19 @@
     return String(GM_config.get('ant_api_key') || '').trim();
   }
 
+  function getAntUserId() {
+    const value = String(GM_config.get('ant_user_id') || '').trim();
+    return /^\d+$/.test(value) && Number(value) > 0 ? value : '';
+  }
+
+  function isAdoptionTargetModeEnabled() {
+    return Boolean(GM_config.get('use_adoption_target'));
+  }
+
+  function getTargetAdoptionCount() {
+    return parseNonNegativeInteger(GM_config.get('target_adoption_count')) || 0;
+  }
+
   function getScanPageCount() {
     const value = Number.parseInt(GM_config.get('scan_page_count'), 10);
     return Math.min(MAX_SCAN_PAGES, Number.isFinite(value) && value > 0 ? value : 10);
@@ -1821,7 +2216,89 @@
     return (Number.isFinite(value) ? Math.max(value, ANT_API_INTERVAL_MIN_SECONDS) : 3) * 1000;
   }
 
+  function normalizeResurrectionFilterState(raw) {
+    const saved = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const numberOr = (value, fallback) => {
+      const parsed = Number.parseFloat(String(value ?? '').replaceAll(',', ''));
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+    };
+    const rewardAmount = RESURRECTION_REWARD_AMOUNTS.includes(Number(saved.rewardAmount))
+      ? Number(saved.rewardAmount)
+      : 0;
+    const rewardMode = ['at-least', 'exact', 'greater'].includes(saved.rewardMode)
+      ? saved.rewardMode
+      : 'at-least';
+    const seedingFilter = ['All rows', 'Seeding only', 'Not seeding only'].includes(
+      saved.seedingFilter
+    )
+      ? saved.seedingFilter
+      : 'All rows';
+    const sortField = RESURRECTION_SORT_FIELDS.includes(saved.sortField)
+      ? saved.sortField
+      : REWARD_GIB_LABEL;
+    const sortDirection = ['Descending', 'Ascending'].includes(saved.sortDirection)
+      ? saved.sortDirection
+      : 'Descending';
+    return {
+      minimumBountyPerGib: numberOr(saved.minimumBountyPerGib, 0),
+      useEstimatedOrbsPerGib: false,
+      minimumBounty: 0,
+      minimumCombinedOrbs: 0,
+      rewardAmount,
+      rewardMode,
+      maximumSizeGib: numberOr(saved.maximumSizeGib, 0),
+      excludedFormats: normalizeMediaFilters(saved.excludedFormats),
+      exclusionGroups: normalizeExclusionGroups(saved.exclusionGroups),
+      hideBelowBountyThreshold: Boolean(saved.hideBelowBountyThreshold),
+      hideBelowMinimumBounty: false,
+      hideAboveMaximumSize:
+        saved.hideAboveMaximumSize === undefined ? true : Boolean(saved.hideAboveMaximumSize),
+      hideExcludedFormats: Boolean(saved.hideExcludedFormats),
+      combineMediaFilters: Boolean(saved.combineMediaFilters),
+      hideIgnoredRows: Boolean(saved.hideIgnoredRows),
+      hideGrabbedRows: Boolean(saved.hideGrabbedRows),
+      hideNotEnoughOrbsRows: false,
+      hideAlreadyAdoptedRows: false,
+      showOnlyGrabbedRows: Boolean(saved.showOnlyGrabbedRows),
+      sortField,
+      sortDirection,
+      skipTrumpable: saved.skipTrumpable === undefined ? true : Boolean(saved.skipTrumpable),
+      skipSeededTorrents:
+        saved.skipSeededTorrents === undefined ? true : Boolean(saved.skipSeededTorrents),
+      adoptAdoptableTorrents: Boolean(saved.adoptAdoptableTorrents),
+      stopAtAdoptionLimit: false,
+      showRowProcessingButtons: Boolean(saved.showRowProcessingButtons),
+      seedingFilter
+    };
+  }
+
+  function shouldAdoptAdoptableResurrections() {
+    if (!isResurrectionListingView()) return false;
+    return Boolean(
+      adoptionFilterState?.adoptAdoptableTorrents ??
+      loadResurrectionFilterState().adoptAdoptableTorrents
+    );
+  }
+
+  function loadResurrectionFilterState() {
+    try {
+      const raw = GM_getValue(RESURRECTION_FILTERS_STORAGE_KEY, null);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      return normalizeResurrectionFilterState(parsed);
+    } catch {
+      return normalizeResurrectionFilterState(null);
+    }
+  }
+
+  function saveResurrectionFilterState(state = adoptionFilterState) {
+    GM_setValue(
+      RESURRECTION_FILTERS_STORAGE_KEY,
+      JSON.stringify(normalizeResurrectionFilterState(state))
+    );
+  }
+
   function getDefaultAdoptionFilterState() {
+    if (isResurrectionListingView()) return loadResurrectionFilterState();
     const seedingFilter = String(GM_config.get('seeding_filter') || 'All rows');
     const sortField = String(GM_config.get('default_sort_field') || BOUNTY_GIB_LABEL);
     const sortDirection = String(GM_config.get('default_sort_direction') || 'Descending');
@@ -1868,6 +2345,10 @@
   }
 
   function saveAdoptionFilterSettings() {
+    if (isResurrectionListingView()) {
+      saveResurrectionFilterState(adoptionFilterState);
+      return;
+    }
     persistAdoptionFilterSettings(Object.keys(ADOPTION_FILTER_STATE_FIELDS));
   }
 
@@ -1966,7 +2447,7 @@
   }
 
   function getTableHeaderRow(table) {
-    return table?.querySelector('tr.colhead_dark, thead tr, tr') || null;
+    return table?.querySelector('tr.colhead_dark, tr.colhead, thead tr, tr') || null;
   }
 
   function findAdoptionColumnIndex(table, label) {
@@ -1981,13 +2462,23 @@
     );
   }
 
+  function findValueColumnIndex(table) {
+    const bountyIndex = findAdoptionColumnIndex(table, 'bounty');
+    return bountyIndex >= 0 ? bountyIndex : findAdoptionColumnIndex(table, 'reward');
+  }
+
+  function findListingTimeColumnIndex(table) {
+    const listingIndex = findAdoptionColumnIndex(table, 'listing time');
+    return listingIndex >= 0 ? listingIndex : findAdoptionColumnIndex(table, 'dead since');
+  }
+
   function findAdoptionTable(root = document) {
     const row = root.querySelector?.(FILTERABLE_ROW_SELECTOR);
     if (row) return row.closest('table');
     return (
       [...(root.querySelectorAll?.('table') || [])].find((table) => {
         const text = getTableHeaderRow(table)?.textContent.toLowerCase() || '';
-        return text.includes('size') && text.includes('bounty');
+        return text.includes('size') && (text.includes('bounty') || text.includes('reward'));
       }) || null
     );
   }
@@ -2000,7 +2491,7 @@
   }
 
   function getAdoptionRowBounty(row, table = row.closest('table')) {
-    const index = findAdoptionColumnIndex(table, 'bounty');
+    const index = findValueColumnIndex(table);
     return index >= 0 && row.children[index] ? parseBounty(row.children[index].textContent) : null;
   }
 
@@ -2385,10 +2876,23 @@
     }
   }
 
+  async function deleteStoredKeysInBatches(keys) {
+    if (!keys.length) return;
+    if (typeof GM_deleteValues === 'function') {
+      GM_deleteValues(keys);
+      return;
+    }
+    for (let index = 0; index < keys.length; index += 25) {
+      keys.slice(index, index + 25).forEach((key) => GM_deleteValue(key));
+      if (index + 25 < keys.length) await sleep(0);
+    }
+  }
+
   function clearAdoptionActions() {
     if (!confirm('Delete every saved action for ANT adoption rows?')) return;
     const keys = GM_listValues().filter((key) => String(key).startsWith(ACTION_STORAGE_PREFIX));
-    keys.forEach((key) => GM_deleteValue(key));
+    if (typeof GM_deleteValues === 'function') GM_deleteValues(keys);
+    else keys.forEach((key) => GM_deleteValue(key));
     GM_setValue(ACTION_RECOVERY_SUPPRESS_STORAGE_KEY, true);
     filteredScanActions.clear();
     document.querySelectorAll(FILTERABLE_ROW_SELECTOR).forEach((row) => {
@@ -2396,6 +2900,8 @@
         setRowState(row, 'ready to retry metadata', '');
       } else if (isSkippedAdoptionAction(row.dataset.antAdoptionAction) || row.antAdoptionSkip) {
         setRowState(row, 'ready to check adoption', '');
+      } else {
+        clearIgnoredRowState(row);
       }
       delete row.antAdoptionSkip;
       row.dataset.antAdoptionAction = '';
@@ -2409,9 +2915,14 @@
   }
 
   function clearFilteredScan() {
-    if (!confirm('Delete the saved multi-page adoption scan?')) return;
-    GM_deleteValue(FILTERED_SCAN_STORAGE_KEY);
-    getIncompatibleFilteredScanStorageKeys().forEach((key) => GM_deleteValue(key));
+    const label = getListingMode();
+    if (!confirm(`Delete the saved multi-page ${label} scan?`)) return;
+    const storageKey = getFilteredScanStorageKey();
+    GM_deleteValue(storageKey);
+    if (storageKey === FILTERED_SCAN_STORAGE_KEY) {
+      getIncompatibleFilteredScanStorageKeys().forEach((key) => GM_deleteValue(key));
+    }
+    filteredScanCachedKey = null;
     filteredScanCachedRaw = null;
     filteredScanCachedValue = null;
     deferredFilteredScanRows = [];
@@ -2419,7 +2930,7 @@
     filteredScanReferenceTime = null;
     filteredScanActions = new Map();
     updateOpenLastScanButton();
-    alert('Saved adoption scan cleared.');
+    alert(`Saved ${label} scan cleared.`);
   }
 
   function getIncompatibleFilteredScanStorageKeys() {
@@ -2489,7 +3000,8 @@
   }
 
   function discardFilteredScanCache(reason, details = {}) {
-    GM_deleteValue(FILTERED_SCAN_STORAGE_KEY);
+    GM_deleteValue(getFilteredScanStorageKey());
+    filteredScanCachedKey = null;
     filteredScanCachedRaw = null;
     filteredScanCachedValue = null;
     lifecycleLog('removed incompatible saved scan cache', {
@@ -2500,10 +3012,14 @@
   }
 
   function loadFilteredScan() {
-    removeLegacyFilteredScanCache();
-    const raw = GM_getValue(FILTERED_SCAN_STORAGE_KEY, null);
-    if (raw === filteredScanCachedRaw) return filteredScanCachedValue;
+    const storageKey = getFilteredScanStorageKey();
+    if (storageKey === FILTERED_SCAN_STORAGE_KEY) removeLegacyFilteredScanCache();
+    const raw = GM_getValue(storageKey, null);
+    if (filteredScanCachedKey === storageKey && raw === filteredScanCachedRaw) {
+      return filteredScanCachedValue;
+    }
     if (!raw) {
+      filteredScanCachedKey = storageKey;
       filteredScanCachedRaw = raw;
       filteredScanCachedValue = null;
       return null;
@@ -2518,6 +3034,7 @@
         );
         return null;
       }
+      filteredScanCachedKey = storageKey;
       filteredScanCachedRaw = raw;
       filteredScanCachedValue = scan;
       lifecycleLog('saved scan decoded', {
@@ -2528,10 +3045,11 @@
       });
       return filteredScanCachedValue;
     } catch (error) {
-      GM_deleteValue(FILTERED_SCAN_STORAGE_KEY);
+      GM_deleteValue(storageKey);
+      filteredScanCachedKey = null;
       filteredScanCachedRaw = null;
       filteredScanCachedValue = null;
-      console.warn(`[${SCRIPT_PREFIX}] removed unreadable saved scan cache`, error);
+      debugConsole('warn', `[${SCRIPT_PREFIX}] removed unreadable saved scan cache`, error);
       return null;
     }
   }
@@ -2540,14 +3058,16 @@
     if (!isValidFilteredScan(scan)) {
       throw new TypeError(`Filtered adoption scans must use version ${FILTERED_SCAN_VERSION}.`);
     }
+    const storageKey = getFilteredScanStorageKey();
     const startedAt = performanceNow();
     const encoded = encodeCacheValue(scan);
-    const previous = GM_getValue(FILTERED_SCAN_STORAGE_KEY, null);
+    const previous = GM_getValue(storageKey, null);
     try {
-      GM_setValue(FILTERED_SCAN_STORAGE_KEY, encoded);
-      if (GM_getValue(FILTERED_SCAN_STORAGE_KEY, null) !== encoded) {
+      GM_setValue(storageKey, encoded);
+      if (GM_getValue(storageKey, null) !== encoded) {
         throw new Error('The filtered adoption scan could not be verified after saving.');
       }
+      filteredScanCachedKey = storageKey;
       filteredScanCachedRaw = encoded;
       filteredScanCachedValue = scan;
       lifecycleLog('saved scan persisted', {
@@ -2558,10 +3078,11 @@
       });
     } catch (error) {
       if (previous === null) {
-        GM_deleteValue(FILTERED_SCAN_STORAGE_KEY);
+        GM_deleteValue(storageKey);
       } else {
-        GM_setValue(FILTERED_SCAN_STORAGE_KEY, previous);
+        GM_setValue(storageKey, previous);
       }
+      filteredScanCachedKey = null;
       filteredScanCachedRaw = undefined;
       filteredScanCachedValue = null;
       throw error;
@@ -2583,6 +3104,48 @@
 
   function isAdoptionListingView() {
     return new URL(location.href).searchParams.get('type') === 'adoption';
+  }
+
+  function isResurrectionListingView() {
+    return new URL(location.href).searchParams.get('type') === 'dead';
+  }
+
+  function isSupportedListingView() {
+    return isAdoptionListingView() || isResurrectionListingView();
+  }
+
+  function getListingMode() {
+    return isResurrectionListingView() ? 'resurrection' : 'adoption';
+  }
+
+  function getFilteredScanStorageKey() {
+    return isResurrectionListingView()
+      ? RESURRECTION_FILTERED_SCAN_STORAGE_KEY
+      : FILTERED_SCAN_STORAGE_KEY;
+  }
+
+  function getSortFieldsForView() {
+    return isResurrectionListingView() ? RESURRECTION_SORT_FIELDS : ADOPTION_SORT_FIELDS;
+  }
+
+  function hideNativeResurrectionSearch(root = document) {
+    const form = root?.querySelector?.('form.search_form[name="dead"]');
+    if (!form) return false;
+    const box = form.closest?.('.box') || form;
+    box.hidden = true;
+    return true;
+  }
+
+  function removeResurrectionScanPagination(root = document) {
+    let removed = 0;
+    for (const linkbox of [...(root?.querySelectorAll?.('.linkbox') || [])]) {
+      if (!linkbox.querySelector?.('a[href*="page="], a.pager_next, a.pager_prev, a.pager_last')) {
+        continue;
+      }
+      linkbox.remove();
+      removed += 1;
+    }
+    return removed;
   }
 
   function isAdoptionReadyView() {
@@ -2713,6 +3276,50 @@
       return true;
     } catch (error) {
       debugLog(`${context} marker cleanup failed`, { token, error });
+      return false;
+    }
+  }
+
+  function readAdoptionReadyOutcomes(now = Date.now()) {
+    let raw;
+    try {
+      raw = GM_getValue(ADOPTION_READY_OUTCOMES_STORAGE_KEY, null);
+    } catch {
+      return {};
+    }
+    if (!raw) return {};
+    let parsed;
+    try {
+      parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+      return {};
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const active = {};
+    for (const [token, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        (entry.state === 'adopted' || entry.state === 'failed') &&
+        Number.isFinite(Number(entry.updatedAt)) &&
+        now - Number(entry.updatedAt) <= ADOPTION_READY_OUTCOME_TTL_MS
+      ) {
+        active[token] = { state: entry.state, updatedAt: Number(entry.updatedAt) };
+      }
+    }
+    return active;
+  }
+
+  function recordAdoptionReadyOutcome(token, state) {
+    const key = String(token || '').trim();
+    if (!key || (state !== 'adopted' && state !== 'failed')) return false;
+    try {
+      const now = Date.now();
+      const outcomes = readAdoptionReadyOutcomes(now);
+      outcomes[key] = { state, updatedAt: now };
+      GM_setValue(ADOPTION_READY_OUTCOMES_STORAGE_KEY, JSON.stringify(outcomes));
+      return true;
+    } catch (error) {
+      debugLog('adoption-ready outcome persistence failed', { token: key, state, error });
       return false;
     }
   }
@@ -2904,7 +3511,7 @@
     if (await releaseAdoptionReadyFlow(token)) return true;
     const read = readAdoptionReadyFlowRecord();
     if (!read.ok || (read.flow?.token === token && isAdoptionReadyFlowActive(read.flow))) {
-      setTimeout(() => releaseAdoptionReadyFlowWithRetry(token), ADOPTION_READY_FLOW_RETRY_MS);
+      scheduleTimer(() => releaseAdoptionReadyFlowWithRetry(token), ADOPTION_READY_FLOW_RETRY_MS);
     }
     return false;
   }
@@ -2913,18 +3520,21 @@
     if (!isAdoptionReadyView()) return null;
     const existing = document.querySelector('#ant-adoption-ready-notice');
     if (existing) return existing;
-    const source = new URL(location.href).searchParams.get('ant_adoption_source');
+    const params = new URL(location.href).searchParams;
+    const source = params.get('ant_adoption_source');
+    const modeLabel =
+      params.get('ant_adoption_mode') === 'resurrection' ? 'RESURRECTION' : 'ADOPTION';
     const notice = document.createElement('div');
     notice.id = 'ant-adoption-ready-notice';
     notice.dataset.state = 'ready';
     notice.textContent = source
-      ? `READY FOR ADOPTION — the automatically grabbed ${source} torrent has completed in qui.`
-      : 'READY FOR ADOPTION — the automatically grabbed matching torrent has completed in qui.';
+      ? `READY FOR ${modeLabel} — the automatically grabbed ${source} torrent has completed in qui.`
+      : `READY FOR ${modeLabel} — the automatically grabbed matching torrent has completed in qui.`;
     const target =
       document.querySelector('.thin > h2, #content > h2, h2') ||
       document.querySelector('.thin, #content, body');
     target?.parentNode?.insertBefore(notice, target.nextSibling);
-    document.title = `READY FOR ADOPTION - ${document.title}`;
+    document.title = `READY FOR ${modeLabel} - ${document.title}`;
     return notice;
   }
 
@@ -3001,13 +3611,20 @@
     if (!token) return;
     adoptionReadyFlowStops.get(token)?.();
     let stopped = false;
+    let cancelRenewal = null;
+    let cancelDeadline = null;
     const stop = () => {
       stopped = true;
+      cancelRenewal?.();
+      cancelRenewal = null;
+      cancelDeadline?.();
+      cancelDeadline = null;
       if (adoptionReadyFlowStops.get(token) === stop) adoptionReadyFlowStops.delete(token);
     };
     adoptionReadyFlowStops.set(token, stop);
     const scheduleRenewal = (delay) => {
-      if (!stopped) setTimeout(() => renewFlow(), delay);
+      cancelRenewal?.();
+      cancelRenewal = stopped ? null : scheduleTimer(() => renewFlow(), delay);
     };
     const renewFlow = async () => {
       if (stopped) return;
@@ -3035,7 +3652,7 @@
         scheduleRenewal(ADOPTION_READY_FLOW_RETRY_MS);
       }
     };
-    setTimeout(
+    cancelDeadline = scheduleTimer(
       () => {
         if (stopped) return false;
         stop();
@@ -3207,6 +3824,7 @@
         message:
           'Timed out waiting for the matching ANT torrent to reach 100% and seed in qui; this page remains open for manual handling.'
       };
+      recordAdoptionReadyOutcome(readyMarker?.token, 'failed');
       updateAdoptionReadyNotice(notice, result);
       await finishAdoptionReadyPageHandling(readyMarker?.token);
       return result;
@@ -3227,7 +3845,7 @@
           ADOPTION_READY_QUI_POLL_INTERVAL_MS,
       deadlineAt
     );
-    setTimeout(
+    scheduleTimer(
       () => pollAdoptionReadyForqui(readyMarker, notice, startedAt, deadlineAt),
       Math.max(0, nextPollAt - completedAt)
     );
@@ -3244,6 +3862,7 @@
           ? 'Auto-adoption skipped: the ANT torrent recheck was not verified at 100%; use the adoption control below.'
           : 'Auto-adoption skipped: no valid completion marker or ANT filename.'
       };
+      recordAdoptionReadyOutcome(readyMarker?.token, 'failed');
       updateAdoptionReadyNotice(notice, result);
       if (readyMarker?.token) await finishAdoptionReadyPageHandling(readyMarker.token);
       return result;
@@ -3272,6 +3891,7 @@
         state: 'not-triggered',
         message: 'Auto-adoption stopped: this page no longer owns the active adoption flow.'
       };
+      recordAdoptionReadyOutcome(readyMarker.token, 'failed');
       updateAdoptionReadyNotice(notice, result);
       await finishAdoptionReadyPageHandling(readyMarker.token);
       return result;
@@ -3283,6 +3903,7 @@
         message:
           'Timed out waiting for the matching ANT torrent to reach 100% and seed in qui; this page remains open for manual handling.'
       };
+      recordAdoptionReadyOutcome(readyMarker.token, 'failed');
       updateAdoptionReadyNotice(notice, result);
       await finishAdoptionReadyPageHandling(readyMarker.token);
       return result;
@@ -3320,6 +3941,7 @@
         state: 'not-triggered',
         message: 'Auto-adoption stopped: this page no longer owns the active adoption flow.'
       };
+      recordAdoptionReadyOutcome(readyMarker.token, 'failed');
       updateAdoptionReadyNotice(notice, result);
       await finishAdoptionReadyPageHandling(readyMarker.token);
       return result;
@@ -3342,6 +3964,7 @@
         state: 'not-triggered',
         message: 'Auto-adoption stopped: this page no longer owns the active adoption flow.'
       };
+      recordAdoptionReadyOutcome(readyMarker.token, 'failed');
       updateAdoptionReadyNotice(notice, result);
       await finishAdoptionReadyPageHandling(readyMarker.token);
       return result;
@@ -3355,6 +3978,12 @@
           startedAt,
           deadlineAt,
           result.message
+        );
+      }
+      if (result.state === 'adopted' || result.state === 'not-triggered') {
+        recordAdoptionReadyOutcome(
+          readyMarker.token,
+          result.state === 'adopted' ? 'adopted' : 'failed'
         );
       }
       updateAdoptionReadyNotice(notice, result);
@@ -3394,7 +4023,7 @@
       state: 'waiting',
       message: 'Waiting for the active adoption flow state to become available.'
     });
-    setTimeout(
+    scheduleTimer(
       () => initializeAdoptionReadyView(startedAt),
       Math.min(ADOPTION_READY_FLOW_RETRY_MS, remainingMs)
     );
@@ -3419,6 +4048,7 @@
     }
     if (readyMarker?.state === 'adopted') {
       if (readyMarker.token === flowToken && isAdoptionReadyDispatchConfirmed()) {
+        recordAdoptionReadyOutcome(flowToken, 'adopted');
         updateAdoptionReadyNotice(notice, { state: 'adopted' });
         if (clearAdoptionReadyUrlParams()) {
           deleteAdoptionReadyMarker(readyMarker.token, 'adopted');
@@ -3426,6 +4056,7 @@
         void finishAdoptionReadyPageHandling(flowToken);
         return true;
       }
+      recordAdoptionReadyOutcome(flowToken, 'failed');
       deleteAdoptionReadyMarker(flowToken, 'undispatched adopted');
       updateAdoptionReadyNotice(notice, {
         state: 'not-triggered',
@@ -3483,6 +4114,7 @@
     );
     startAdoptionReadyquiPolling(readyMarker, notice, startedAt).catch(async (error) => {
       debugLog('adoption-ready qui polling failed', { error });
+      recordAdoptionReadyOutcome(readyMarker.token, 'failed');
       updateAdoptionReadyNotice(notice, {
         state: 'not-triggered',
         message: 'Automatic adoption failed while checking qui; use the button below.'
@@ -3527,6 +4159,44 @@
       offset: String(offset)
     });
     return `${ANT_ADOPTION_API_URL}?${params}`;
+  }
+
+  function buildAntUserInfoApiUrl(userId) {
+    const params = new URLSearchParams({
+      action: 'user',
+      method: 'getuserinfo',
+      type: 'id',
+      user: String(userId)
+    });
+    return `${ANT_ADOPTION_API_URL}?${params}`;
+  }
+
+  async function fetchAntUserAdoptionCount(button = null) {
+    const apiKey = getAntApiKey();
+    if (!apiKey) {
+      throw new Error(
+        'Set your ANT API key (with User access) in Settings before using adoption target mode.'
+      );
+    }
+    const userId = getAntUserId();
+    if (!userId) {
+      throw new Error(
+        'Set your numeric ANT user ID in Settings before using adoption target mode.'
+      );
+    }
+    const payload = await requestAntAdoptionApiPage(
+      buildAntUserInfoApiUrl(userId),
+      apiKey,
+      'ANT user info API',
+      button,
+      'User'
+    );
+    const adoptions = parseNonNegativeInteger(payload?.response?.Adoptions);
+    if (adoptions === null) {
+      throw new Error('ANT user info API response did not contain a valid Adoptions count.');
+    }
+    debugLog('ANT user adoption count fetched', { userId, adoptions });
+    return adoptions;
   }
 
   function parseNonNegativeInteger(value) {
@@ -3985,8 +4655,137 @@
     }
   }
 
+  function parseScannedResurrectionPageHtml(html, pageNumber = 1) {
+    captureAntDownloadAuthFromHtml(html);
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const table = findAdoptionTable(doc);
+    if (!table) {
+      if (pageNumber === 1) {
+        throw new Error('Could not find the ANT resurrection table on page 1.');
+      }
+      return { entries: [], hasNextPage: false };
+    }
+    const entries = [];
+    for (const row of table.querySelectorAll(FILTERABLE_ROW_SELECTOR)) {
+      const torrentId = getRowTorrentId(row);
+      if (!torrentId) continue;
+      const sizeGiB = getAdoptionRowSizeGiB(row, table);
+      const bounty = getAdoptionRowBounty(row, table);
+      entries.push({
+        bounty,
+        estimatedRevivalBonus: 0,
+        html: row.outerHTML,
+        metadata: getAdoptionRowMetadata(row),
+        releaseGroup: getAdoptionReleaseGroup(row),
+        seeding: isAdoptionRowSeeding(row),
+        sizeGiB,
+        torrentId,
+        trumpable: isTrumpableRow(row),
+        zeroSeed: row.classList?.contains('zeroseed') === true
+      });
+    }
+    const pageLinks = [...(doc.querySelectorAll?.('.linkbox a[href*="page="]') || [])];
+    const hasNextPage =
+      pageLinks.length === 0 ||
+      Boolean(doc.querySelector?.('.linkbox a.pager_next')) ||
+      pageLinks.some((link) => {
+        try {
+          return (
+            new URL(link.getAttribute('href'), 'https://anthelion.me').searchParams.get('page') ===
+            String(pageNumber + 1)
+          );
+        } catch {
+          return false;
+        }
+      });
+    return { entries, hasNextPage };
+  }
+
+  async function scanResurrectionPages(button) {
+    const pageLimit = getScanPageCount();
+    const rows = [];
+    const seen = new Set();
+    let pageCount = 0;
+
+    try {
+      for (let index = 1; index <= pageLimit; index += 1) {
+        if (index > 1) {
+          await sleepWithButtonCountdown(
+            getScanDelayMs(),
+            button,
+            `for resurrection page ${index}/${pageLimit}`
+          );
+        }
+        if (button) button.textContent = `Scanning resurrection page ${index}/${pageLimit}...`;
+        const url = buildAdoptionPageUrl(index, false);
+        const html = await requestAntPage(url, `ANT resurrection page ${index}`);
+        const { entries: pageRows, hasNextPage } = parseScannedResurrectionPageHtml(html, index);
+        pageCount = index;
+
+        let addedOnPage = 0;
+        for (const entry of pageRows) {
+          const key = entry.torrentId || entry.html;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          rows.push(entry);
+          addedOnPage += 1;
+        }
+        if (pageRows.length === 0 || addedOnPage === 0 || !hasNextPage) break;
+      }
+
+      const scan = {
+        version: FILTERED_SCAN_VERSION,
+        releaseGroupVersion: RELEASE_GROUP_VERSION,
+        scannedAt: new Date().toISOString(),
+        pageCount: Math.max(1, pageCount),
+        scanMode: 'resurrection-pages',
+        minimumBounty: 0,
+        sourceUrl: buildAdoptionPageUrl(1, false),
+        rows: rows.map((entry) => entry.html),
+        rowData: rows.map((entry, originalIndex) => ({
+          bounty: entry.bounty,
+          bountyPerGib:
+            entry.sizeGiB && entry.bounty !== null ? entry.bounty / entry.sizeGiB : null,
+          estimatedRevivalBonus: 0,
+          metadata: entry.metadata,
+          originalIndex,
+          releaseGroup: entry.releaseGroup,
+          seeding: entry.seeding,
+          sizeGiB: entry.sizeGiB,
+          torrentId: entry.torrentId,
+          trumpable: entry.trumpable,
+          zeroSeed: entry.zeroSeed
+        }))
+      };
+      const previousReleaseGroups = getSavedScanReleaseGroups();
+      saveFilteredScan(scan);
+      rememberReleaseGroups([
+        ...previousReleaseGroups,
+        ...scan.rowData.map(({ releaseGroup }) => releaseGroup)
+      ]);
+      updateOpenLastScanButton();
+    } finally {
+      if (button) {
+        button.textContent = `Scan ${getScanPageCount()} resurrection pages`;
+      }
+    }
+  }
+
   function startAdoptionScan(button, untilMinimumBounty = false) {
     if (adoptionScanRunning) return;
+    if (isResurrectionListingView()) {
+      adoptionScanRunning = true;
+      updateAdoptionScanButtons();
+      return scanResurrectionPages(button)
+        .catch((error) => {
+          debugConsole('error', 'ANT resurrection scan failed:', error);
+          alert(`Resurrection scan failed: ${error.message || error}`);
+        })
+        .finally(() => {
+          adoptionScanRunning = false;
+          updateAdoptionScanButtons();
+        });
+    }
     if (!getAntApiKey()) {
       alert('Set your ANT API key (with Search access) in Settings before starting a scan.');
       return;
@@ -4000,7 +4799,7 @@
     updateAdoptionScanButtons();
     return scanAdoptionPages(button, untilMinimumBounty)
       .catch((error) => {
-        console.error('ANT adoption scan failed:', error);
+        debugConsole('error', 'ANT adoption scan failed:', error);
         alert(`Adoption scan failed: ${error.message || error}`);
       })
       .finally(() => {
@@ -4012,7 +4811,7 @@
   function openLastFilteredScan() {
     if (adoptionScanRunning) return;
     if (!loadFilteredScan()) {
-      alert('No saved adoption scan is available.');
+      alert(`No saved ${getListingMode()} scan is available.`);
       return;
     }
     window.open(buildAdoptionPageUrl(1, true), '_blank');
@@ -4096,6 +4895,15 @@
         : bountyPerGib <= state.minimumBountyPerGib);
     const belowMinimumBounty =
       state.minimumBounty > 0 && (!Number.isFinite(bounty) || bounty < state.minimumBounty);
+    const rewardAmount = Number(state.rewardAmount) || 0;
+    const rewardMismatch =
+      rewardAmount > 0 &&
+      (!Number.isFinite(bounty) ||
+        (state.rewardMode === 'exact'
+          ? bounty !== rewardAmount
+          : state.rewardMode === 'greater'
+            ? bounty <= rewardAmount
+            : bounty < rewardAmount));
     const aboveMaximum =
       state.maximumSizeGib > 0 && Number.isFinite(sizeGiB) && sizeGiB > state.maximumSizeGib;
     const wrongSeedingState =
@@ -4105,6 +4913,7 @@
       ? action !== 'grabbed'
       : (state.hideBelowBountyThreshold && belowThreshold) ||
         (state.hideBelowMinimumBounty && belowMinimumBounty) ||
+        rewardMismatch ||
         (state.hideAboveMaximumSize && aboveMaximum) ||
         (state.hideExcludedFormats && excluded) ||
         (state.hideIgnoredRows && action === 'ignored') ||
@@ -4216,7 +5025,7 @@
         (table && data.estimatedRevivalBonus === undefined)
     );
     if (!legacyEntries.length) return true;
-    const timeIndex = table ? findAdoptionColumnIndex(table, 'listing time') : -1;
+    const timeIndex = table ? findListingTimeColumnIndex(table) : -1;
     // Keep deferred old rows inert while reading their saved fields.
     const owner = document.createElement('template').content.ownerDocument;
     const rows = parseSavedScanRows(legacyEntries, owner);
@@ -4271,7 +5080,7 @@
           GM_setValue(`${RELEASE_GROUP_CATALOG_PREFIX}${name}`, true);
       }
     } catch (error) {
-      console.warn(`[${SCRIPT_PREFIX}] could not remember release groups`, error);
+      debugConsole('warn', `[${SCRIPT_PREFIX}] could not remember release groups`, error);
     }
   }
 
@@ -4303,15 +5112,16 @@
   function restoreFilteredScanRows() {
     if (!isFilteredAdoptionView()) return false;
     const startedAt = performanceNow();
+    const mode = getListingMode();
     const scan = loadFilteredScan();
     if (!scan) {
-      alert('The saved adoption scan is missing or invalid.');
+      alert(`The saved ${mode} scan is missing or invalid.`);
       return false;
     }
 
     const table = findAdoptionTable();
     if (!table) {
-      alert('Could not find the ANT adoption table for the saved scan.');
+      alert(`Could not find the ANT ${mode} table for the saved scan.`);
       return false;
     }
 
@@ -4376,8 +5186,9 @@
     filteredScanReferenceTime = referenceTime;
     appendSavedScanRows(body, renderEntries, renderedRows);
     parent?.insertBefore(body, nextSibling?.parentNode === parent ? nextSibling : null);
-    document.title = `Filtered ANT adoptions - ${document.title}`;
+    document.title = `Filtered ANT ${isResurrectionListingView() ? 'resurrections' : 'adoptions'} - ${document.title}`;
     document.documentElement.dataset.antAdoptionFilteredView = '1';
+    if (isResurrectionListingView()) removeResurrectionScanPagination();
     lifecycleLog('saved scan rows restored', {
       deferredRows: deferredFilteredScanRows.length,
       durationMs: elapsedMilliseconds(startedAt),
@@ -4430,11 +5241,15 @@
   function ensureAdoptionColumns(table) {
     const header = getTableHeaderRow(table);
     if (!header) return;
+    const isResurrection = isResurrectionListingView();
+    const columnsToAdd = isResurrection
+      ? [[BOUNTY_GIB_COLUMN_CLASS, REWARD_GIB_LABEL]]
+      : [
+          [BOUNTY_GIB_COLUMN_CLASS, BOUNTY_GIB_LABEL],
+          [ESTIMATED_ORBS_GIB_COLUMN_CLASS, ESTIMATED_ORBS_GIB_LABEL]
+        ];
 
-    for (const [columnClass, label] of [
-      [BOUNTY_GIB_COLUMN_CLASS, BOUNTY_GIB_LABEL],
-      [ESTIMATED_ORBS_GIB_COLUMN_CLASS, ESTIMATED_ORBS_GIB_LABEL]
-    ]) {
+    for (const [columnClass, label] of columnsToAdd) {
       if (header.querySelector(`.${columnClass}`)) continue;
       const cell = document.createElement('td');
       cell.className = `sign ${columnClass}`;
@@ -4450,11 +5265,30 @@
     }
 
     if (isFilteredAdoptionView()) {
+      if (isResurrection) {
+        const rewardIndex = findAdoptionColumnIndex(table, 'reward');
+        const rewardCell = rewardIndex >= 0 ? header.children[rewardIndex] : null;
+        if (rewardCell && !rewardCell.querySelector('a')) {
+          const link = document.createElement('a');
+          link.href = 'javascript:void(0)';
+          link.textContent = 'Reward';
+          rewardCell.textContent = '';
+          rewardCell.appendChild(link);
+        }
+      }
       for (const link of header.querySelectorAll('a')) {
         const order = new URL(link.href, location.href).searchParams.get('order');
         const field =
-          { Name: 'Torrent', Size: 'Size', Bounty: 'Bounty', Time: 'Listing Time' }[order] ||
-          ([BOUNTY_GIB_LABEL, ESTIMATED_ORBS_GIB_LABEL].includes(link.textContent)
+          {
+            Name: 'Torrent',
+            Size: 'Size',
+            Bounty: 'Bounty',
+            Time: 'Listing Time',
+            Since: 'Dead Since'
+          }[order] ||
+          ([BOUNTY_GIB_LABEL, REWARD_GIB_LABEL, ESTIMATED_ORBS_GIB_LABEL, 'Reward'].includes(
+            link.textContent
+          )
             ? link.textContent
             : null);
         if (!field || link.dataset.antAdoptionSort) continue;
@@ -4512,6 +5346,8 @@
       ) {
         delete row.antAdoptionSkip;
         setRowState(row, 'action updated: ready to process', '');
+      } else if (select.value !== 'ignored') {
+        clearIgnoredRowState(row);
       }
       rescan.hidden = select.value !== 'broken';
       applyAdoptionFilters(false);
@@ -4537,14 +5373,19 @@
   function decorateAdoptionRows() {
     const startedAt = performanceNow();
     const referenceTime = filteredScanReferenceTime ?? Date.now();
+    const isResurrection = isResurrectionListingView();
     let decoratedCount = 0;
     let savedActionKeys = null;
     document.querySelectorAll('table').forEach((table) => {
       const headerText = getTableHeaderRow(table)?.textContent.toLowerCase() || '';
-      if (!headerText.includes('size') || !headerText.includes('bounty')) return;
+      if (
+        !headerText.includes('size') ||
+        (!headerText.includes('bounty') && !headerText.includes('reward'))
+      )
+        return;
       const sizeIndex = findAdoptionColumnIndex(table, 'size');
-      const bountyIndex = findAdoptionColumnIndex(table, 'bounty');
-      const timeIndex = findAdoptionColumnIndex(table, 'listing time');
+      const bountyIndex = findValueColumnIndex(table);
+      const timeIndex = findListingTimeColumnIndex(table);
       ensureAdoptionColumns(table);
       table.querySelectorAll(FILTERABLE_ROW_SELECTOR).forEach((row, index) => {
         if (row.dataset.antAdoptionDecorated === 'true') return;
@@ -4597,20 +5438,25 @@
           ? String(listingTime)
           : '';
 
-        const estimatedRevivalBonus = scanData
-          ? scanData.estimatedRevivalBonus
-          : estimateAdoptionRevivalBonus(
-              row.classList?.contains('zeroseed') === true,
-              listingTime,
-              referenceTime
-            );
+        const estimatedRevivalBonus = isResurrection
+          ? 0
+          : scanData
+            ? scanData.estimatedRevivalBonus
+            : estimateAdoptionRevivalBonus(
+                row.classList?.contains('zeroseed') === true,
+                listingTime,
+                referenceTime
+              );
         const estimatedRate = adoptionOrbsPerGib(bounty, estimatedRevivalBonus, sizeGiB);
         row.dataset.antAdoptionEstimatedRevivalBonus = estimatedRevivalBonus ?? '';
         row.dataset.antAdoptionEstimatedOrbsGib = estimatedRate ?? '';
-        for (const [columnClass, rate] of [
-          [BOUNTY_GIB_COLUMN_CLASS, bountyPerGib],
-          [ESTIMATED_ORBS_GIB_COLUMN_CLASS, estimatedRate]
-        ]) {
+        const rateColumns = isResurrection
+          ? [[BOUNTY_GIB_COLUMN_CLASS, bountyPerGib]]
+          : [
+              [BOUNTY_GIB_COLUMN_CLASS, bountyPerGib],
+              [ESTIMATED_ORBS_GIB_COLUMN_CLASS, estimatedRate]
+            ];
+        for (const [columnClass, rate] of rateColumns) {
           if (row.querySelector(`.${columnClass}`)) continue;
           const cell = document.createElement('td');
           cell.className = `right ${columnClass}`;
@@ -4638,11 +5484,14 @@
     const startedAt = performanceNow();
     const datasetField = {
       [BOUNTY_GIB_LABEL]: 'antAdoptionBountyGib',
+      [REWARD_GIB_LABEL]: 'antAdoptionBountyGib',
       [ESTIMATED_ORBS_GIB_LABEL]: 'antAdoptionEstimatedOrbsGib',
       Bounty: 'antAdoptionBounty',
+      Reward: 'antAdoptionBounty',
       Size: 'antAdoptionSizeGib',
       Torrent: 'antAdoptionName',
       'Listing Time': 'antAdoptionListingTime',
+      'Dead Since': 'antAdoptionListingTime',
       'Scan order': 'antAdoptionOriginalIndex'
     }[field];
     if (!datasetField) return;
@@ -4727,6 +5576,7 @@
     );
     let visible = 0;
     let visibleZeroSeed = 0;
+    let visibleIgnored = 0;
     const rows = [...document.querySelectorAll(FILTERABLE_ROW_SELECTOR)];
 
     rows.forEach((row) => {
@@ -4763,13 +5613,19 @@
       if (!hidden) {
         visible += 1;
         if (row.classList.contains('zeroseed')) visibleZeroSeed += 1;
+        if (action === 'ignored') visibleIgnored += 1;
       }
     });
 
     const status = document.querySelector('#ant-adoption-filter-status');
     const scannedRowCount = loadFilteredScan()?.rows.length || rows.length;
     if (status)
-      status.textContent = `Showing ${visible} of ${scannedRowCount} adoption rows (${visibleZeroSeed} with zero seeders)`;
+      status.textContent = `Showing ${visible} of ${scannedRowCount} ${getListingMode()} rows (${visibleZeroSeed} with zero seeders)`;
+    const unignoreButton = document.querySelector('#ant-adoption-unignore-visible');
+    if (unignoreButton) {
+      unignoreButton.textContent = `Unignore showing ignored (${visibleIgnored})`;
+      unignoreButton.disabled = visibleIgnored === 0;
+    }
     updateRunProgressReadyState(visibleZeroSeed);
     if (isFilteredAdoptionView()) {
       lifecycleLog('adoption filters applied', {
@@ -4788,7 +5644,7 @@
       rows.some((row) => isRowEligibleForCachedDataRestore(row, loadAllCachedStatuses))
     ) {
       queueCachedRowStatusesOnPageLoad().catch((error) => {
-        console.warn(`[${SCRIPT_PREFIX}] visible row cache restoration failed`, error);
+        debugConsole('warn', `[${SCRIPT_PREFIX}] visible row cache restoration failed`, error);
       });
     }
     if (isFilteredAdoptionView()) {
@@ -4825,6 +5681,7 @@
   function addAdoptionFilterControls() {
     if (document.querySelector('#ant-adoption-filter-toolbar')) return;
     adoptionFilterState ||= getDefaultAdoptionFilterState();
+    const isResurrection = isResurrectionListingView();
 
     const toolbar = document.createElement('details');
     toolbar.id = 'ant-adoption-filter-toolbar';
@@ -4832,7 +5689,7 @@
     const heading = document.createElement('summary');
     heading.className = 'ant-filter-heading';
     const title = document.createElement('span');
-    title.textContent = 'Adoption filters';
+    title.textContent = isResurrection ? 'Resurrection filters' : 'Adoption filters';
     const status = document.createElement('span');
     status.id = 'ant-adoption-filter-status';
     heading.append(title, status);
@@ -4840,7 +5697,7 @@
     body.className = 'ant-filter-body';
     const sections = {};
     for (const [key, title] of [
-      ['limits', 'Bounty, Orbs and size'],
+      ['limits', isResurrection ? 'Reward and size' : 'Bounty, Orbs and size'],
       ['visibility', 'Row visibility'],
       ['sort', 'Sorting'],
       ['media', 'Media filters']
@@ -4856,7 +5713,7 @@
     toolbar.append(heading, body);
 
     const minimumPerGibLabel = document.createElement('label');
-    minimumPerGibLabel.textContent = 'Min bounty/GiB ';
+    minimumPerGibLabel.textContent = isResurrection ? 'Min reward/GiB ' : 'Min bounty/GiB ';
     const minimumPerGibInput = document.createElement('input');
     minimumPerGibInput.type = 'number';
     minimumPerGibInput.min = '0';
@@ -4866,6 +5723,59 @@
       applyAdoptionFilters();
     });
     minimumPerGibLabel.appendChild(minimumPerGibInput);
+
+    let rewardAmountSelect = null;
+    let rewardModeSelect = null;
+    if (isResurrection) {
+      const rewardLabel = document.createElement('label');
+      rewardLabel.textContent = 'Reward ';
+      rewardAmountSelect = document.createElement('select');
+      rewardAmountSelect.id = 'ant-resurrection-reward-amount';
+      [
+        ['0', 'Any'],
+        ...RESURRECTION_REWARD_AMOUNTS.map((amount) => [
+          String(amount),
+          `${amount.toLocaleString()} Orbs`
+        ])
+      ].forEach(([value, text]) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        rewardAmountSelect.appendChild(option);
+      });
+      rewardAmountSelect.value = String(adoptionFilterState.rewardAmount || 0);
+
+      const rewardModeLabel = document.createElement('label');
+      rewardModeLabel.textContent = 'Reward match ';
+      rewardModeSelect = document.createElement('select');
+      rewardModeSelect.id = 'ant-resurrection-reward-mode';
+      [
+        ['at-least', 'Or more (>=)'],
+        ['exact', 'Exact (=)'],
+        ['greater', 'Greater than (>)']
+      ].forEach(([value, text]) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        rewardModeSelect.appendChild(option);
+      });
+      rewardModeSelect.value = adoptionFilterState.rewardMode || 'at-least';
+      rewardModeSelect.disabled = Number(rewardAmountSelect.value) === 0;
+
+      rewardAmountSelect.addEventListener('change', () => {
+        adoptionFilterState.rewardAmount = Math.max(0, Number(rewardAmountSelect.value) || 0);
+        rewardModeSelect.disabled = adoptionFilterState.rewardAmount === 0;
+        applyAdoptionFilters();
+      });
+      rewardModeSelect.addEventListener('change', () => {
+        adoptionFilterState.rewardMode = rewardModeSelect.value;
+        applyAdoptionFilters();
+      });
+
+      rewardLabel.appendChild(rewardAmountSelect);
+      rewardModeLabel.appendChild(rewardModeSelect);
+      sections.limits.append(rewardLabel, rewardModeLabel);
+    }
 
     const minimumBountyLabel = document.createElement('label');
     minimumBountyLabel.textContent = 'Min bounty ';
@@ -4922,8 +5832,11 @@
       document,
       adoptionFilterState.excludedFormats,
       (values, name) => {
-        if (name === RELEASE_GROUP_FILTER) saveReleaseGroupSelection(values[name]);
         adoptionFilterState.excludedFormats = values;
+        if (name === RELEASE_GROUP_FILTER) {
+          if (isResurrection) saveResurrectionFilterState(adoptionFilterState);
+          else saveReleaseGroupSelection(values[name]);
+        }
         applyAdoptionFilters();
       },
       false,
@@ -4965,7 +5878,7 @@
     sortFieldLabel.textContent = 'Sort by ';
     const sortFieldSelect = document.createElement('select');
     sortFieldSelect.id = 'ant-adoption-sort-field';
-    ADOPTION_SORT_FIELDS.forEach((value) => {
+    getSortFieldsForView().forEach((value) => {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = value;
@@ -4998,17 +5911,19 @@
     sections.limits.appendChild(minimumPerGibLabel);
     createFilterCheckbox(
       sections.limits,
-      'Hide below minimum bounty/GiB',
+      isResurrection ? 'Hide below minimum reward/GiB' : 'Hide below minimum bounty/GiB',
       'hideBelowBountyThreshold'
     );
-    createFilterCheckbox(
-      sections.limits,
-      'Include estimated revival bonus in minimum bounty/GiB',
-      'useEstimatedOrbsPerGib'
-    );
-    sections.limits.appendChild(minimumBountyLabel);
-    createFilterCheckbox(sections.limits, 'Hide below minimum bounty', 'hideBelowMinimumBounty');
-    sections.limits.appendChild(minimumOrbsLabel);
+    if (!isResurrection) {
+      createFilterCheckbox(
+        sections.limits,
+        'Include estimated revival bonus in minimum bounty/GiB',
+        'useEstimatedOrbsPerGib'
+      );
+      sections.limits.appendChild(minimumBountyLabel);
+      createFilterCheckbox(sections.limits, 'Hide below minimum bounty', 'hideBelowMinimumBounty');
+      sections.limits.appendChild(minimumOrbsLabel);
+    }
     sections.limits.appendChild(maximumLabel);
     createFilterCheckbox(sections.limits, 'Hide above maximum size', 'hideAboveMaximumSize');
     createFilterCheckbox(sections.media, 'Apply media filters', 'hideExcludedFormats');
@@ -5039,18 +5954,32 @@
       'Skip torrents that now have seeders',
       'skipSeededTorrents'
     );
-    createFilterCheckbox(
-      sections.visibility,
-      fields.stop_at_adoption_limit.label,
-      'stopAtAdoptionLimit'
-    );
+    if (isResurrection) {
+      createFilterCheckbox(
+        sections.visibility,
+        'Also adopt adoptable torrents',
+        'adoptAdoptableTorrents'
+      );
+    } else {
+      createFilterCheckbox(
+        sections.visibility,
+        fields.stop_at_adoption_limit.label,
+        'stopAtAdoptionLimit'
+      );
+    }
     createFilterCheckbox(sections.visibility, 'Hide ignored rows', 'hideIgnoredRows');
-    createFilterCheckbox(sections.visibility, 'Hide Not enough Orbs rows', 'hideNotEnoughOrbsRows');
-    createFilterCheckbox(
-      sections.visibility,
-      'Hide Already adopted rows',
-      'hideAlreadyAdoptedRows'
-    );
+    if (!isResurrection) {
+      createFilterCheckbox(
+        sections.visibility,
+        'Hide Not enough Orbs rows',
+        'hideNotEnoughOrbsRows'
+      );
+      createFilterCheckbox(
+        sections.visibility,
+        'Hide Already adopted rows',
+        'hideAlreadyAdoptedRows'
+      );
+    }
     createFilterCheckbox(sections.visibility, 'Hide trumpable rows', 'skipTrumpable');
     createFilterCheckbox(
       sections.visibility,
@@ -5065,6 +5994,7 @@
     showAll.addEventListener('click', () => {
       adoptionFilterState.hideBelowBountyThreshold = false;
       adoptionFilterState.hideBelowMinimumBounty = false;
+      adoptionFilterState.rewardAmount = 0;
       adoptionFilterState.hideAboveMaximumSize = false;
       adoptionFilterState.hideExcludedFormats = false;
       adoptionFilterState.hideIgnoredRows = false;
@@ -5077,25 +6007,39 @@
       toolbar.querySelectorAll('input[data-filter-state]').forEach((input) => {
         input.checked = Boolean(adoptionFilterState[input.dataset.filterState]);
       });
+      if (rewardAmountSelect) rewardAmountSelect.value = '0';
+      if (rewardModeSelect) rewardModeSelect.disabled = true;
       grabbedSelect.value = 'All grabbed states';
       seedingSelect.value = 'All rows';
       applyAdoptionFilters();
     });
 
+    const unignoreVisible = document.createElement('button');
+    unignoreVisible.id = 'ant-adoption-unignore-visible';
+    unignoreVisible.type = 'button';
+    unignoreVisible.textContent = 'Unignore showing ignored (0)';
+    unignoreVisible.disabled = true;
+    unignoreVisible.addEventListener('click', unignoreVisibleIgnoredRows);
+
     const saveSettings = document.createElement('button');
     saveSettings.type = 'button';
-    saveSettings.textContent = 'Save page settings globally';
+    const saveIdleLabel = isResurrection
+      ? 'Save resurrection filters'
+      : 'Save page settings globally';
+    saveSettings.textContent = saveIdleLabel;
     saveSettings.addEventListener('click', () => {
       saveAdoptionFilterSettings();
-      saveSettings.textContent = 'Page settings saved';
-      setTimeout(() => {
-        saveSettings.textContent = 'Save page settings globally';
+      saveSettings.textContent = isResurrection
+        ? 'Resurrection filters saved'
+        : 'Page settings saved';
+      scheduleTimer(() => {
+        saveSettings.textContent = saveIdleLabel;
       }, 1500);
     });
 
     const actions = document.createElement('div');
     actions.className = 'ant-filter-actions';
-    actions.append(showAll, saveSettings);
+    actions.append(showAll, unignoreVisible, saveSettings);
     body.appendChild(actions);
 
     const mainToolbar = document.querySelector('#ant-cross-seed-toolbar');
@@ -5109,6 +6053,10 @@
   function refreshAdoptionViewFromSettings() {
     adoptionFilterState = getDefaultAdoptionFilterState();
     updateAdoptionScanButtons();
+    const runButton = document.querySelector('#ant-cross-seed-run');
+    if (runButton && !rowProcessingRunning) {
+      runButton.textContent = getRunButtonIdleText(getRowLimit(), true);
+    }
     if (!isFilteredAdoptionView()) return;
     document.querySelector('#ant-adoption-filter-toolbar')?.remove();
     decorateAdoptionRows();
@@ -5121,7 +6069,7 @@
     const scanButton = document.querySelector('#ant-adoption-scan');
     if (scanButton) {
       if (!adoptionScanRunning) {
-        scanButton.textContent = `Scan ${getScanPageCount()} adoption pages`;
+        scanButton.textContent = `Scan ${getScanPageCount()} ${getListingMode()} pages`;
       }
       scanButton.disabled = adoptionScanRunning;
     }
@@ -5138,6 +6086,17 @@
     updateOpenLastScanButton();
   }
 
+  function clearIgnoredRowState(row) {
+    const marker = row?.querySelector('.ant-cross-seed-state');
+    if (!marker || !/^ignored:/i.test(String(marker.textContent || '').trim())) return;
+    if (typeof marker.remove === 'function') {
+      marker.remove();
+    } else {
+      marker.textContent = '';
+      if (marker.dataset) marker.dataset.state = '';
+    }
+  }
+
   function markAdoptionRowAction(row, action, torrentId = '', refreshFilters = true) {
     const id = torrentId || row?.dataset?.antAdoptionTorrentId || getRowTorrentId(row);
     if (!row || !id) return false;
@@ -5147,6 +6106,7 @@
     if (select) select.value = action;
     const rescan = row.querySelector('.ant-cross-seed-rescan-metadata');
     if (rescan) rescan.hidden = action !== 'broken';
+    if (action !== 'ignored') clearIgnoredRowState(row);
     if (refreshFilters) applyAdoptionFilters(false);
     return true;
   }
@@ -5166,6 +6126,39 @@
       return false;
     }
     return markAdoptionRowAction(row, 'ignored', id, refreshFilters);
+  }
+
+  async function unignoreVisibleIgnoredRows() {
+    const rows = [...document.querySelectorAll(FILTERABLE_ROW_SELECTOR)].filter(
+      (row) => !row.hidden && row.dataset.antAdoptionAction === 'ignored'
+    );
+    if (rows.length === 0) return 0;
+    if (!confirm(`Unignore ${rows.length} showing ignored row${rows.length === 1 ? '' : 's'}?`)) {
+      return 0;
+    }
+    const button = document.querySelector('#ant-adoption-unignore-visible');
+    if (button) {
+      button.disabled = true;
+      button.textContent = `Unignoring ${rows.length}...`;
+    }
+    const keysToDelete = [];
+    let count = 0;
+    rows.forEach((row) => {
+      const id = row?.dataset?.antAdoptionTorrentId || getRowTorrentId(row);
+      if (!id) return;
+      keysToDelete.push(actionStorageKey(id));
+      filteredScanActions.delete(String(id));
+      row.dataset.antAdoptionAction = '';
+      const select = row.querySelector(`.${ACTION_COLUMN_CLASS} select`);
+      if (select) select.value = '';
+      const rescan = row.querySelector('.ant-cross-seed-rescan-metadata');
+      if (rescan) rescan.hidden = true;
+      clearIgnoredRowState(row);
+      count += 1;
+    });
+    await deleteStoredKeysInBatches(keysToDelete);
+    if (count > 0) applyAdoptionFilters(false);
+    return count;
   }
 
   function updateOpenLastScanButton() {
@@ -5296,7 +6289,9 @@
         ? storedCacheEntryMatchesAnyPrefix(storedKey, prefixes)
         : false
     );
-    keys.forEach((storedKey) => GM_deleteValue(storedKey));
+    if (typeof GM_deleteValues === 'function') GM_deleteValues(keys);
+    else keys.forEach((storedKey) => GM_deleteValue(storedKey));
+    trackerResultIndexMemo.clear();
     debugLog('cache prefixes deleted', { prefixes, count: keys.length });
     return keys.length;
   }
@@ -5428,7 +6423,13 @@
     }
   }
 
-  async function requestAntAdoptionApiPage(url, apiKey, pageDescription, button) {
+  async function requestAntAdoptionApiPage(
+    url,
+    apiKey,
+    pageDescription,
+    button,
+    requiredAccess = 'Search'
+  ) {
     let response;
     let text;
     try {
@@ -5463,7 +6464,7 @@
       const detail = apiError ? `: ${apiError}` : '';
       const advice =
         response.status === 401 || response.status === 403
-          ? ' Check your ANT API key in Settings, ensure it has Search access, and confirm two-factor authentication is enabled on your ANT account.'
+          ? ` Check your ANT API key in Settings, ensure it has ${requiredAccess} access, and confirm two-factor authentication is enabled on your ANT account.`
           : response.status === 429
             ? ' ANT API rate limit exceeded (5 requests per 10 seconds). Increase API request interval in Settings or try again later.'
             : '';
@@ -5488,7 +6489,9 @@
             method: options.method || 'GET',
             url: options.url,
             status: response.status,
-            responseLength: response.responseText?.length || 0
+            responseLength: options.responseType
+              ? response.response?.byteLength || response.response?.size || 0
+              : response.responseText?.length || 0
           });
           resolve(response);
         },
@@ -5578,7 +6581,7 @@
       })
       .catch((error) => {
         debugLog('icon data URL fetch failed', { site, iconUrl, error });
-        console.warn('Tracker icon cache failed:', site, error);
+        debugConsole('warn', 'Tracker icon cache failed:', site, error);
         return '';
       });
     iconDataUrlPromises.set(key, promise);
@@ -6067,14 +7070,54 @@
     );
   }
 
-  function checkAntAdoption(row, doc, torrentId, adoptionLimitReached) {
+  function getAntTrumpableReason(summaryRow, detailsRow) {
+    const reasonNode = detailsRow?.querySelector?.('.tl_trumpable');
+    if (reasonNode) {
+      const containerText = String(reasonNode.parentNode?.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const match = containerText.match(/Trumpable\s*reason\s*:\s*(.+)/i);
+      return match ? match[1].trim() : true;
+    }
+    return Boolean(summaryRow?.querySelector?.('.tl_trumpable'));
+  }
+
+  function checkAntAdoption(
+    row,
+    doc,
+    torrentId,
+    adoptionLimitReached,
+    isResurrection = isResurrectionListingView()
+  ) {
     const summaryRow = doc.getElementById(`torrent${torrentId}`);
     const detailsRow = doc.getElementById(`torrent_${torrentId}`);
     if (!summaryRow || !detailsRow) {
       throw new Error(`ANT response is missing torrent ${torrentId}.`);
     }
-    if (!adoptionLimitReached && !findAdoptionButton(torrentId, detailsRow)) {
+    const adoptable = Boolean(findAdoptionButton(torrentId, detailsRow));
+    if (isResurrection) {
+      row.dataset.antResurrectionAdoptable = String(adoptable);
+      debugLog('resurrection adoptability checked', {
+        torrentId,
+        adoptable,
+        willAdopt: adoptable && shouldAdoptAdoptableResurrections()
+      });
+    } else if (!adoptionLimitReached && !adoptable) {
       return { action: 'already-adopted', message: 'Already adopted: adoption button unavailable' };
+    }
+
+    const trumpable = getAntTrumpableReason(summaryRow, detailsRow);
+    if (trumpable) {
+      row.dataset.antAdoptionTrumpable = 'true';
+      if (shouldSkipTrumpableRows()) {
+        return {
+          action: 'ignored',
+          message:
+            typeof trumpable === 'string' && trumpable
+              ? `ignored: trumpable - ${trumpable}`
+              : 'ignored: trumpable'
+        };
+      }
     }
 
     // ANT's numeric columns are size, snatches, seeders, and leechers.
@@ -6087,6 +7130,7 @@
     if (seeders > 0 && shouldSkipSeededTorrents()) {
       return { message: `Skipped: ANT reports ${seeders} seeder${seeders === 1 ? '' : 's'}` };
     }
+    if (isResurrection) return null;
 
     const bonus = seeders > 0 ? 0 : getAntRevivalBonus(detailsRow);
     const bounty = parseBounty(row.dataset.antAdoptionBounty);
@@ -6122,6 +7166,199 @@
       }
     }
     return null;
+  }
+
+  function getAvistazConfig(tracker) {
+    const enabled = Boolean(GM_config.get(tracker.key));
+    const username = String(GM_config.get(`${tracker.key}_user`) || '').trim();
+    const password = String(GM_config.get(`${tracker.key}_pass`) || '').trim();
+    const pid = String(GM_config.get(`${tracker.key}_pid`) || '').trim();
+    const token = String(GM_config.get(`${tracker.key}_token`) || '').trim();
+    const baseUrl = cleanBaseUrl(tracker.baseUrl);
+    return { enabled, username, password, pid, token, baseUrl };
+  }
+
+  function hasAvistazAuth(config) {
+    return Boolean(config.token || (config.username && config.password && config.pid));
+  }
+
+  function normalizeAvistazFilename(value) {
+    return stripTorrentExtension(String(value || '').trim()).replaceAll(' ', '.');
+  }
+
+  function extensionlessFilenameMatches(candidate, targetFilename, normalizeSpaces = false) {
+    const norm = (value) => (normalizeSpaces ? value.replaceAll(' ', '.') : value);
+    const target = normalizeFilename(targetFilename);
+    const candidateName = normalizeFilename(stripTorrentExtension(candidate));
+    if (!target || !candidateName) return false;
+    if (norm(candidateName) === norm(target)) return true;
+    if (isVideoFile(candidateName) || !isVideoFile(target)) return false;
+    return norm(candidateName) === norm(stripExtension(target));
+  }
+
+  function extensionlessAntMatch(candidates, antMetadata, normalizeSpaces = false) {
+    const antFiles = videoFilesForMatch(antMetadata?.files || []);
+    const antFilename = antMetadata?.filename || '';
+    if (antMetadata?.rootFolder || antFiles.length > 1) return false;
+    const targets = [antFilename, ...(antFiles.length === 1 ? [antFiles[0].name] : [])];
+    return candidates.some((candidate) =>
+      targets.some((target) => extensionlessFilenameMatches(candidate, target, normalizeSpaces))
+    );
+  }
+
+  function avistazFilenameMatchesAnt(fileName, antMetadata) {
+    return extensionlessAntMatch([fileName], antMetadata, true);
+  }
+
+  function avistazMatchToResult(site, entry, antMetadata) {
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      Array.isArray(entry) ||
+      !isNonemptyString(entry.file_name) ||
+      !isNonemptyString(entry.download)
+    ) {
+      throw new TypeError(`${site} returned an invalid torrent entry.`);
+    }
+    const seeders = parseRequiredTrackerSeeders(entry.seed ?? entry.seeders, site);
+    const files = getObjectFileList(entry);
+    const matched = files.length
+      ? candidateMatchesAntFiles(files, antMetadata)
+      : avistazFilenameMatchesAnt(entry.file_name, antMetadata);
+    if (!matched) return null;
+
+    return {
+      site,
+      seeders,
+      downloadUrl: entry.download.trim(),
+      detailsUrl: isNonemptyString(entry.url) ? entry.url.trim() : '',
+      title: normalizeAvistazFilename(entry.file_name) || antMetadata.filename
+    };
+  }
+
+  async function loginAvistazTracker(tracker, config) {
+    if (!config.username || !config.password || !config.pid) {
+      throw new Error(`${tracker.site} authentication requires username, password, and PID.`);
+    }
+    const json = await requestJson({
+      method: 'POST',
+      url: `${config.baseUrl}/api/v1/jackett/auth`,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      data: JSON.stringify({
+        username: config.username,
+        password: config.password,
+        pid: config.pid
+      })
+    });
+    if (!isNonemptyString(json?.token)) {
+      throw new Error(`${tracker.site} authentication failed: missing token.`);
+    }
+    const token = json.token.trim();
+    GM_config.set(`${tracker.key}_token`, token);
+    GM_config.write();
+    return token;
+  }
+
+  async function searchAvistazTracker(tracker, antMetadata) {
+    const config = getAvistazConfig(tracker);
+    const imdbId = normalizeImdbId(antMetadata?.imdbId);
+    debugLog('AvistaZ tracker config', {
+      site: tracker.site,
+      enabled: config.enabled,
+      hasToken: Boolean(config.token),
+      hasCredentials: Boolean(config.username && config.password && config.pid),
+      baseUrl: config.baseUrl,
+      imdbId,
+      filename: antMetadata?.filename
+    });
+    if (!config.enabled || !hasAvistazAuth(config) || !config.baseUrl || !imdbId) {
+      debugLog('AvistaZ tracker skipped', {
+        site: tracker.site,
+        enabled: config.enabled,
+        hasAuth: hasAvistazAuth(config),
+        hasBaseUrl: Boolean(config.baseUrl),
+        hasImdbId: Boolean(imdbId)
+      });
+      return null;
+    }
+
+    let token = config.token || (await loginAvistazTracker(tracker, config));
+    const url = `${config.baseUrl}/api/v1/jackett/torrents?imdb=${encodeURIComponent(imdbId)}`;
+    const fetchResults = (bearer) =>
+      gmRequest({
+        method: 'GET',
+        url,
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          Accept: 'application/json'
+        }
+      });
+
+    let response = await fetchResults(token);
+    if (
+      (response.status === 401 || response.status === 412) &&
+      config.username &&
+      config.password &&
+      config.pid
+    ) {
+      GM_config.set(`${tracker.key}_token`, '');
+      GM_config.write();
+      token = await loginAvistazTracker(tracker, config);
+      response = await fetchResults(token);
+    }
+
+    if (response.status === 404) {
+      if (
+        String(response.responseText || '')
+          .trim()
+          .startsWith('<')
+      ) {
+        throw new Error(`HTTP 404 from ${redactDebugUrl(url)}`);
+      }
+      debugLog('AvistaZ tracker search result', {
+        site: tracker.site,
+        imdbId,
+        filename: antMetadata?.filename,
+        rawCount: 0,
+        strictMatchCount: 0,
+        best: null
+      });
+      return null;
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`HTTP ${response.status} from ${redactDebugUrl(url)}`);
+    }
+
+    let json;
+    try {
+      json = JSON.parse(response.responseText);
+    } catch (error) {
+      const preview = String(response.responseText || '')
+        .slice(0, 160)
+        .replaceAll(/\s+/g, ' ')
+        .trim();
+      throw new SyntaxError(
+        `Invalid JSON from ${redactDebugUrl(url)}: ${error.message || error}. Response preview: ${preview}`
+      );
+    }
+
+    if (!Array.isArray(json?.data)) {
+      throw new TypeError(`${tracker.site} returned an invalid search response.`);
+    }
+    const matches = json.data
+      .map((entry) => avistazMatchToResult(tracker.site, entry, antMetadata))
+      .filter(Boolean);
+    debugLog('AvistaZ tracker search result', {
+      site: tracker.site,
+      imdbId,
+      filename: antMetadata?.filename,
+      rawCount: json.data.length,
+      strictMatchCount: matches.length,
+      best: pickBestMatch(matches)
+    });
+
+    return pickBestMatch(matches);
   }
 
   function getUnit3dConfig(tracker) {
@@ -6671,7 +7908,12 @@
     throw new Error(`qui file lookup failed (${attempted.map(redactDebugUrl).join(' | ')})`);
   }
 
-  async function postToqui(config, source, shouldContinue = () => true) {
+  async function postToqui(
+    config,
+    source,
+    shouldContinue = () => true,
+    torrentFilename = 'ant.torrent'
+  ) {
     const candidateUrls = buildProxyAddCandidateUrls(config.baseUrl, config.token);
     if (candidateUrls.length === 0) {
       throw new Error('Missing qui base URL or token.');
@@ -6690,7 +7932,7 @@
     });
     const formData = new FormData();
     if (Array.isArray(source)) formData.append('urls', source.join('\n'));
-    else formData.append('torrents', source, 'ant.torrent');
+    else formData.append('torrents', source, torrentFilename);
     if (config.savePath) formData.append('savepath', config.savePath);
     if (config.categories) formData.append('category', splitCsv(config.categories).join(','));
     if (config.tags) formData.append('tags', splitCsv(config.tags).join(','));
@@ -6764,9 +8006,9 @@
   }
 
   // ponytail: v1 info hash only; a v2-only torrent never appears in qui and the recheck times out.
-  async function getTorrentInfoHash(bytes) {
+  async function getTorrentInfoHash(bytes, label = 'ANT') {
     const invalid = () => {
-      throw new Error('Invalid ANT torrent file.');
+      throw new Error(`Invalid ${label} torrent file.`);
     };
     const decode = (start, end) => new TextDecoder().decode(bytes.subarray(start, end));
     const stringEnd = (index) => {
@@ -7297,7 +8539,7 @@
   }
 
   function schedulequiCrossSeedFollowupPoll(jobKey, delayMs = qui_ANT_FOLLOW_UP_POLL_INTERVAL_MS) {
-    setTimeout(
+    scheduleTimer(
       () => {
         runquiCrossSeedFollowup(jobKey).catch((error) => {
           debugLog('qui cross-seed follow-up poll failed', { jobKey, error });
@@ -7657,11 +8899,14 @@
       url.searchParams.set(ADOPTION_READY_TOKEN_PARAM, String(job.adoptionReadyToken));
     }
     if (job?.site) url.searchParams.set('ant_adoption_source', String(job.site));
+    if (job?.isResurrection && !(job.adoptable && shouldAdoptAdoptableResurrections())) {
+      url.searchParams.set('ant_adoption_mode', 'resurrection');
+    }
     return url.toString();
   }
 
   function scheduleAdoptionReadyPageOpenRetry(jobKey) {
-    setTimeout(() => {
+    scheduleTimer(() => {
       const currentJob = quiAddJobs.get(jobKey);
       if (currentJob && !currentJob.adoptionPageOpened) {
         return openAdoptionReadyPage(jobKey, currentJob);
@@ -7735,6 +8980,7 @@
       return false;
     }
     job.adoptionPageOpened = true;
+    job.adoptionPageOpenedAt = Date.now();
     job.updatedAt = Date.now();
     quiAddJobs.set(jobKey, job);
     debugLog('auto qui adoption page opened', {
@@ -7749,6 +8995,14 @@
 
   function scheduleAdoptionReadyPage(jobKey, job) {
     if (!job?.autoAdded || job.adoptionPageScheduled || job.adoptionPageOpened) return false;
+    // Dead torrents without an active adoption option finish once ANT rechecks and seeds.
+    if (
+      job.isResurrection &&
+      GM_config.get('qui_auto_trigger_adoption') &&
+      !(job.adoptable && shouldAdoptAdoptableResurrections())
+    ) {
+      return false;
+    }
     try {
       createAdoptionReadyMarker(job);
     } catch (error) {
@@ -7860,7 +9114,7 @@
             site: job.site,
             error
           });
-          console.warn('qui add monitor poll failed:', error);
+          debugConsole('warn', 'qui add monitor poll failed:', error);
         }
       }
     } finally {
@@ -7885,7 +9139,8 @@
       qui_ADD_POLL_INTERVAL_MS * (elapsedMinutes + 1),
       qui_ADD_MAX_POLL_INTERVAL_MS
     );
-    const timer = setTimeout(async () => {
+    let timer = null;
+    timer = scheduleTimer(async () => {
       if (quiAddPollTimer !== timer) return;
       try {
         await pollquiAddJobs();
@@ -7905,7 +9160,7 @@
 
   function stopquiAddPolling(reason = '') {
     if (quiAddPollTimer) {
-      clearTimeout(quiAddPollTimer);
+      quiAddPollTimer();
       quiAddPollTimer = null;
     }
     debugLog('qui add polling stopped', { reason });
@@ -7954,6 +9209,20 @@
           ),
         search: (antMetadata) => searchHdb(antMetadata)
       },
+      ...avistazTrackers.map((tracker) => ({
+        site: tracker.site,
+        enabled: () => Boolean(getAvistazConfig(tracker).enabled),
+        ready: (antMetadata) => {
+          const config = getAvistazConfig(tracker);
+          return Boolean(
+            config.enabled &&
+            hasAvistazAuth(config) &&
+            config.baseUrl &&
+            normalizeImdbId(antMetadata?.imdbId)
+          );
+        },
+        search: (antMetadata) => searchAvistazTracker(tracker, antMetadata)
+      })),
       ...unit3dTrackers.map((tracker) => ({
         site: tracker.site,
         enabled: () => Boolean(getUnit3dConfig(tracker).enabled),
@@ -8208,7 +9477,11 @@
       });
       return true;
     } catch (error) {
-      console.warn(`[${SCRIPT_PREFIX}] legacy row processing cache migration failed`, error);
+      debugConsole(
+        'warn',
+        `[${SCRIPT_PREFIX}] legacy row processing cache migration failed`,
+        error
+      );
       lifecycleLog('legacy row processing cache migration failed', {
         durationMs: elapsedMilliseconds(startedAt),
         error: String(error?.message || error)
@@ -8237,7 +9510,13 @@
   }
 
   function getTrackerResultIndex(key) {
-    return normalizeTrackerResultIndex(cacheGet(key, null));
+    if (!GM_config.get('use_cache')) return createTrackerResultIndex();
+    const raw = GM_getValue(cacheStorageKey(key), null);
+    const memo = trackerResultIndexMemo.get(key);
+    if (memo && memo.raw === raw) return memo.value;
+    const value = normalizeTrackerResultIndex(cacheGet(key, null));
+    trackerResultIndexMemo.set(key, { raw, value });
+    return value;
   }
 
   function isValidTrackerMatch(site, match) {
@@ -8294,6 +9573,7 @@
     for (const key of [trackerNullResultsCacheKey(), trackerMatchResultsCacheKey()]) {
       const index = getTrackerResultIndex(key);
       if (!Object.hasOwn(index.sites?.[site] || {}, filename)) continue;
+      trackerResultIndexMemo.delete(key);
       delete index.sites[site][filename];
       if (Object.keys(index.sites[site]).length === 0) delete index.sites[site];
       index.updatedAt = Date.now();
@@ -8310,6 +9590,8 @@
 
     const nullIndex = getTrackerResultIndex(trackerNullResultsCacheKey());
     const matchIndex = getTrackerResultIndex(trackerMatchResultsCacheKey());
+    trackerResultIndexMemo.delete(trackerNullResultsCacheKey());
+    trackerResultIndexMemo.delete(trackerMatchResultsCacheKey());
     nullIndex.sites[site] ||= {};
     matchIndex.sites[site] ||= {};
 
@@ -8526,7 +9808,7 @@
           site: trackers[index]?.site,
           reason: result.reason
         });
-        console.warn('Tracker filename lookup failed:', result.reason);
+        debugConsole('warn', 'Tracker filename lookup failed:', result.reason);
         return null;
       })
       .filter(Boolean);
@@ -8618,6 +9900,8 @@
       followUpSavePath: '',
       followUpRunAt: 0,
       autoAdded: Boolean(autoAdded),
+      isResurrection: isResurrectionListingView(),
+      adoptable: row?.dataset?.antResurrectionAdoptable === 'true',
       adoptionPageScheduled: false,
       adoptionPageOpened: false,
       submittedAtSec: Math.floor(Date.now() / 1000),
@@ -9185,10 +10469,192 @@
     return { batch, stats };
   }
 
-  function getRunButtonIdleText(limit, hasRemaining) {
+  function countPendingAdoptionJobs(baselineFetchedAt) {
+    const outcomes = readAdoptionReadyOutcomes();
+    const activeFlow = getActiveAdoptionReadyFlow();
+    const byTorrent = new Map();
+    for (const job of quiAddJobs.values()) {
+      if (!job || job.error || job.followUpStatus === 'failed') continue;
+      if (isSkippedAdoptionAction(getTorrentAction(job.torrentId))) continue;
+      const outcome = job.adoptionReadyToken ? outcomes[job.adoptionReadyToken] : null;
+      if (outcome?.state === 'failed') continue;
+      const id = String(job.torrentId || job.key || '');
+      if (!id) continue;
+      if (outcome?.state === 'adopted') {
+        byTorrent.set(id, Number(outcome.updatedAt) >= baselineFetchedAt ? 'adopted' : 'baseline');
+        continue;
+      }
+      if (
+        job.adoptionPageOpened &&
+        Number(job.adoptionPageOpenedAt || 0) < baselineFetchedAt &&
+        (!activeFlow || activeFlow.token !== job.adoptionReadyToken)
+      ) {
+        continue;
+      }
+      if (!byTorrent.has(id)) byTorrent.set(id, 'pending');
+    }
+    let pending = 0;
+    let adoptedSinceBaseline = 0;
+    for (const status of byTorrent.values()) {
+      if (status === 'pending') pending += 1;
+      else if (status === 'adopted') adoptedSinceBaseline += 1;
+    }
+    return { pending, adoptedSinceBaseline };
+  }
+
+  function getAdoptionTargetProgress(targetState) {
+    const { pending, adoptedSinceBaseline } = countPendingAdoptionJobs(
+      targetState.baselineFetchedAt
+    );
+    const current = targetState.baselineAdoptions + adoptedSinceBaseline;
+    const projected = current + pending;
+    return {
+      target: targetState.target,
+      baseline: targetState.baselineAdoptions,
+      current,
+      pending,
+      adoptedSinceBaseline,
+      projected,
+      remaining: Math.max(0, targetState.target - projected),
+      reached: projected >= targetState.target
+    };
+  }
+
+  function formatAdoptionTargetSummary(progress) {
+    const parts = [`Current adoptions: ${progress.current}/${progress.target}`];
+    if (progress.pending) parts.push(`${progress.pending} in progress`);
+    parts.push(`${progress.remaining} more to process`);
+    return parts.join(', ');
+  }
+
+  function getRunButtonIdleText(
+    limit,
+    hasRemaining,
+    adoptionTargetMode = !isResurrectionListingView() && isAdoptionTargetModeEnabled()
+  ) {
     if (!hasRemaining) return 'No uncached rows remaining';
-    if (limit > 0) return `Process next ${limit} adoption rows`;
-    return 'Search adoption rows';
+    const mode = getListingMode();
+    if (adoptionTargetMode) {
+      const target = getTargetAdoptionCount();
+      return target > 0
+        ? `Process until adoption count reached (${target})`
+        : 'Process until adoption count reached';
+    }
+    if (limit > 0) return `Process next ${limit} ${mode} rows`;
+    return `Search ${mode} rows`;
+  }
+
+  // ponytail: GM storage lease without Web Locks; sub-ms simultaneous clicks across tabs can both start.
+  function readRowProcessingLockRecord(now = Date.now()) {
+    try {
+      const raw = GM_getValue(ROW_PROCESSING_LOCK_STORAGE_KEY, null);
+      if (!raw) return null;
+      const record = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (
+        record?.version === 1 &&
+        typeof record.token === 'string' &&
+        record.token &&
+        Number.isFinite(Number(record.expiresAt)) &&
+        Number(record.expiresAt) > now
+      ) {
+        return record;
+      }
+    } catch (error) {
+      debugLog('row processing lock read failed', { error });
+    }
+    return null;
+  }
+
+  function tryClaimRowProcessingLock(token, mode) {
+    const now = Date.now();
+    const active = readRowProcessingLockRecord(now);
+    if (active && active.token !== token) {
+      return { acquired: false, owner: active };
+    }
+    const record = {
+      version: 1,
+      token,
+      mode,
+      startedAt: Number(active?.startedAt) || now,
+      updatedAt: now,
+      expiresAt: now + ROW_PROCESSING_LOCK_LEASE_MS
+    };
+    try {
+      GM_setValue(ROW_PROCESSING_LOCK_STORAGE_KEY, JSON.stringify(record));
+    } catch (error) {
+      debugLog('row processing lock write failed', { token, mode, error });
+      return { acquired: false, owner: active };
+    }
+    return { acquired: true, owner: null };
+  }
+
+  function renewRowProcessingLock(token, mode) {
+    const now = Date.now();
+    const active = readRowProcessingLockRecord(now);
+    if (active && active.token !== token) return false;
+    const record = {
+      version: 1,
+      token,
+      mode,
+      startedAt: Number(active?.startedAt) || now,
+      updatedAt: now,
+      expiresAt: now + ROW_PROCESSING_LOCK_LEASE_MS
+    };
+    try {
+      GM_setValue(ROW_PROCESSING_LOCK_STORAGE_KEY, JSON.stringify(record));
+      return true;
+    } catch (error) {
+      debugLog('row processing lock renewal failed', { token, mode, error });
+      return false;
+    }
+  }
+
+  function releaseRowProcessingLock(token) {
+    if (!token) return false;
+    try {
+      const raw = GM_getValue(ROW_PROCESSING_LOCK_STORAGE_KEY, null);
+      if (!raw) return true;
+      const record = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (record?.token && record.token !== token) return false;
+      GM_deleteValue(ROW_PROCESSING_LOCK_STORAGE_KEY);
+      return true;
+    } catch (error) {
+      debugLog('row processing lock release failed', { token, error });
+      return false;
+    }
+  }
+
+  function waitForLockPollOrCancel(ms) {
+    return new Promise((resolve) => {
+      let cancelTimer = null;
+      const finish = () => {
+        if (cancelRowProcessingLockWait === finish) cancelRowProcessingLockWait = null;
+        cancelTimer?.();
+        cancelTimer = null;
+        resolve();
+      };
+      cancelRowProcessingLockWait = finish;
+      cancelTimer = scheduleTimer(finish, ms);
+    });
+  }
+
+  async function waitForRowProcessingLock(token, mode, button, initialOwner = null) {
+    let owner = initialOwner;
+    while (!rowProcessingCancelRequested) {
+      if (!owner) {
+        const claim = tryClaimRowProcessingLock(token, mode);
+        if (claim.acquired) return { acquired: true, cancelled: false };
+        owner = claim.owner;
+      }
+      const ownerMode = owner?.mode || 'other';
+      const waitMessage = `Waiting for ${ownerMode} processing to finish...`;
+      if (button) button.textContent = `Waiting for ${ownerMode}...`;
+      updateRunProgress(0, 0, waitMessage, 'running');
+      debugLog('row processing waiting for active cross-tab run', { mode, owner });
+      owner = null;
+      await waitForLockPollOrCancel(ROW_PROCESSING_LOCK_POLL_MS);
+    }
+    return { acquired: false, cancelled: true };
   }
 
   function setRowProcessingControls(running) {
@@ -9211,6 +10677,7 @@
   function requestRowProcessingCancellation() {
     if (!rowProcessingRunning || rowProcessingCancelRequested) return false;
     rowProcessingCancelRequested = true;
+    cancelRowProcessingLockWait?.();
     setRowProcessingControls(true);
     const display = document.querySelector('#ant-cross-seed-progress');
     const bar = display?.querySelector('progress');
@@ -9301,7 +10768,19 @@
     row.dataset.antCrossSeedTrackerSites = (cached.trackerSites || []).join(',');
     renderquiMatches(row, cached.filename, cached.quiMatches || []);
     appendMatches(row, cached.trackerMatches || [], cached.filename);
-    setRowState(row, cached.statusText || 'cached processing data', cached.statusState || 'done');
+    const isStaleIgnoredStatus =
+      action !== 'ignored' && /^ignored:/i.test(String(cached.statusText || '').trim());
+    const restoredStatusText = isStaleIgnoredStatus
+      ? cached.trackerMatches?.length
+        ? `${cached.trackerMatches.length} cached match${cached.trackerMatches.length === 1 ? '' : 'es'}`
+        : 'no matches'
+      : cached.statusText || 'cached processing data';
+    const restoredStatusState = isStaleIgnoredStatus
+      ? cached.trackerMatches?.length
+        ? 'done'
+        : 'empty'
+      : cached.statusState || 'done';
+    setRowState(row, restoredStatusText, restoredStatusState);
     return true;
   }
 
@@ -9439,7 +10918,7 @@
     const savedSkip = getAdoptionSkipReason(row, action);
     if (savedSkip) {
       showAdoptionSkip(row, savedSkip);
-      return { delayMs: ADOPTION_SKIP_DELAY_MS };
+      return { delayMs: ADOPTION_SKIP_DELAY_MS, skipReason: savedSkip };
     }
     delete row.antAdoptionSkip;
     const rowTrackers = rowMeta.trackers || getTrackersForRow(row, trackers);
@@ -9459,14 +10938,14 @@
       debugLog('row skipped', { index, total, reason: 'trumpable' });
       setRowState(row, `skipped trumpable (${index}/${total})`, 'skipped');
       restoreRowTitleLink(row, titleSnapshot);
-      return;
+      return { skipReason: 'Skipped trumpable' };
     }
 
     if (isM2tsRow(row)) {
       debugLog('row skipped', { index, total, reason: 'm2ts' });
       setRowState(row, `skipped m2ts (${index}/${total})`, 'skipped');
       restoreRowTitleLink(row, titleSnapshot);
-      return;
+      return { skipReason: 'Skipped m2ts' };
     }
 
     const groupId = rowMeta.groupId || getRowGroupId(row);
@@ -9495,16 +10974,22 @@
       return true;
     }
 
-    debugLog('row processing start', { index, total, torrentId, groupId });
-    setRowState(row, `checking ANT adoption (${index}/${total})`, 'working');
+    const isResurrection = isResurrectionListingView();
+    debugLog('row processing start', { index, total, torrentId, groupId, isResurrection });
+    setRowState(
+      row,
+      isResurrection
+        ? `checking ANT torrent (${index}/${total})`
+        : `checking ANT adoption (${index}/${total})`,
+      'working'
+    );
     const page = await fetchAntTorrentPage(torrentId, groupId).catch((error) => {
       if (!isRowProcessingCancellationRequested()) throw error;
       return null;
     });
     if (stopForCancellation()) return { cancelled: true };
-    const adoptionLimitReached = hasAntAdoptionLimitNotice(
-      page.getElementById(`torrent_${torrentId}`)
-    );
+    const adoptionLimitReached =
+      !isResurrection && hasAntAdoptionLimitNotice(page.getElementById(`torrent_${torrentId}`));
     const skippedWhileChecking = stopForSavedSkip();
     if (
       adoptionLimitReached &&
@@ -9516,8 +11001,13 @@
       }
       return { adoptionLimitReached: true };
     }
-    if (skippedWhileChecking) return { delayMs: ADOPTION_SKIP_DELAY_MS };
-    const skip = checkAntAdoption(row, page, torrentId, adoptionLimitReached);
+    if (skippedWhileChecking) {
+      return {
+        delayMs: ADOPTION_SKIP_DELAY_MS,
+        skipReason: ADOPTION_ACTION_LABELS[getTorrentAction(torrentId)] || 'Skipped'
+      };
+    }
+    const skip = checkAntAdoption(row, page, torrentId, adoptionLimitReached, isResurrection);
     if (skip) {
       if (skip.action && getTorrentAction(torrentId) !== 'grabbed') {
         markAdoptionRowAction(row, skip.action, torrentId, false);
@@ -9526,7 +11016,7 @@
       }
       showAdoptionSkip(row, skip.message, titleSnapshot);
       applyAdoptionFilters(false);
-      return { delayMs: ADOPTION_SKIP_DELAY_MS };
+      return { delayMs: ADOPTION_SKIP_DELAY_MS, skipReason: skip.message };
     }
 
     const antMetadata = await resolveRowAntMetadata(
@@ -9536,7 +11026,12 @@
       rowMeta.cachedMetadata,
       page
     );
-    if (stopForSavedSkip()) return { delayMs: ADOPTION_SKIP_DELAY_MS };
+    if (stopForSavedSkip()) {
+      return {
+        delayMs: ADOPTION_SKIP_DELAY_MS,
+        skipReason: ADOPTION_ACTION_LABELS[getTorrentAction(torrentId)] || 'Skipped'
+      };
+    }
     if (stopForCancellation()) return { cancelled: true };
     if (!antMetadata) {
       restoreRowTitleLink(row, titleSnapshot);
@@ -9560,7 +11055,7 @@
       renderquiMatches(row, filename, quiMatches);
     } catch (error) {
       debugLog('qui filename lookup failed', { filename, error });
-      console.warn('qui filename lookup failed:', error);
+      debugConsole('warn', 'qui filename lookup failed:', error);
       renderquiError(row, error);
     }
 
@@ -9633,182 +11128,364 @@
   async function run(targetRow = null) {
     if (rowProcessingRunning) return;
     const button = document.querySelector('#ant-cross-seed-run');
-    const rows = targetRow ? [targetRow] : getRows();
-    const limit = getRowLimit();
-    const trackers = getScopedTrackers();
-    const refreshCache = shouldRefreshTrackerCache();
-    const { batch, stats } = collectBatchRows(rows, trackers, limit, refreshCache);
-    applyAdoptionFilters(false);
-    const hasRemaining = stats.eligibleTotal > batch.length;
+    const configuredLimit = getRowLimit();
+    const listingMode = getListingMode();
+    const adoptionTargetMode =
+      !targetRow && !isResurrectionListingView() && isAdoptionTargetModeEnabled();
+    const lockToken =
+      globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     rowProcessingCancelRequested = false;
     setRowProcessingControls(true);
-    debugLog('run start', {
-      rowCount: rows.length,
-      batchCount: batch.length,
-      eligibleTotal: stats.eligibleTotal,
-      trackers: trackers.map((tracker) => tracker.site),
-      limit,
-      refreshCache,
-      skipTrumpable: shouldSkipTrumpableRows(),
-      rowDelaySeconds: getRowDelaySeconds(),
-      useCache: GM_config.get('use_cache'),
-      trackerScope: getTrackerScope() || 'All enabled trackers',
-      qui: {
-        ...getquiConfig(),
-        hasToken: Boolean(getquiConfig().token)
+
+    let lockAcquired = false;
+    const onPageHide = () => {
+      if (lockAcquired) releaseRowProcessingLock(lockToken);
+    };
+    try {
+      const initialClaim = tryClaimRowProcessingLock(lockToken, listingMode);
+      if (!initialClaim.acquired) {
+        const lock = await waitForRowProcessingLock(
+          lockToken,
+          listingMode,
+          button,
+          initialClaim.owner
+        );
+        if (!lock.acquired) {
+          if (button) button.textContent = getRunButtonIdleText(configuredLimit, true);
+          updateRunProgress(
+            0,
+            0,
+            'Cancelled while waiting for other processing to finish.',
+            'cancelled'
+          );
+          rowProcessingCancelRequested = false;
+          setRowProcessingControls(false);
+          return;
+        }
       }
-    });
-    if (batch.length === 0) {
-      if (button) button.textContent = getRunButtonIdleText(limit, Boolean(targetRow));
+      lockAcquired = true;
+      globalThis.addEventListener?.('pagehide', onPageHide, { once: true });
+      let lastLockRenewAt = Date.now();
+      const maybeRenewLock = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastLockRenewAt < ROW_PROCESSING_LOCK_RENEW_INTERVAL_MS) return;
+        lastLockRenewAt = now;
+        renewRowProcessingLock(lockToken, listingMode);
+      };
+
+      let adoptionTarget = null;
+      if (adoptionTargetMode) {
+        try {
+          const target = getTargetAdoptionCount();
+          if (target <= 0) {
+            throw new Error(
+              'Set Target adoption count above zero in Settings before running in adoption target mode.'
+            );
+          }
+          if (button) button.textContent = 'Checking ANT adoption count...';
+          updateRunProgress(0, 0, 'Checking ANT adoption count...', 'running');
+          const baselineFetchedAt = Date.now();
+          const baselineAdoptions = await fetchAntUserAdoptionCount(button);
+          if (rowProcessingCancelRequested) {
+            if (button) button.textContent = getRunButtonIdleText(configuredLimit, true);
+            updateRunProgress(0, 0, 'Cancelled while checking ANT adoption count.', 'cancelled');
+            rowProcessingCancelRequested = false;
+            setRowProcessingControls(false);
+            return;
+          }
+          adoptionTarget = { target, baselineAdoptions, baselineFetchedAt };
+          const initialProgress = getAdoptionTargetProgress(adoptionTarget);
+          if (initialProgress.reached) {
+            if (button) button.textContent = getRunButtonIdleText(configuredLimit, true);
+            const message =
+              initialProgress.current >= initialProgress.target
+                ? `Target adoption count reached (${formatAdoptionTargetSummary(initialProgress)}).`
+                : `Target adoption count (${initialProgress.target}) will be reached when ${initialProgress.pending} in-progress adoption${initialProgress.pending === 1 ? '' : 's'} complete (${formatAdoptionTargetSummary(initialProgress)}).`;
+            updateRunProgress(
+              initialProgress.projected,
+              initialProgress.target,
+              message,
+              'complete'
+            );
+            debugLog('run complete: adoption target already reached', initialProgress);
+            rowProcessingCancelRequested = false;
+            setRowProcessingControls(false);
+            return;
+          }
+        } catch (error) {
+          rowProcessingCancelRequested = false;
+          setRowProcessingControls(false);
+          throw error;
+        }
+      }
+
+      const rows = targetRow ? [targetRow] : getRows();
+      const limit = adoptionTarget ? 0 : configuredLimit;
+      const trackers = getScopedTrackers();
+      const refreshCache = shouldRefreshTrackerCache();
+      const { batch, stats } = collectBatchRows(rows, trackers, limit, refreshCache);
+      applyAdoptionFilters(false);
+      const hasRemaining = stats.eligibleTotal > batch.length;
+      debugLog('run start', {
+        mode: listingMode,
+        rowCount: rows.length,
+        batchCount: batch.length,
+        eligibleTotal: stats.eligibleTotal,
+        trackers: trackers.map((tracker) => tracker.site),
+        limit,
+        adoptionTarget,
+        refreshCache,
+        skipTrumpable: shouldSkipTrumpableRows(),
+        rowDelaySeconds: getRowDelaySeconds(),
+        useCache: GM_config.get('use_cache'),
+        trackerScope: getTrackerScope() || 'All enabled trackers',
+        qui: {
+          ...getquiConfig(),
+          hasToken: Boolean(getquiConfig().token)
+        }
+      });
+      if (batch.length === 0) {
+        if (button) button.textContent = getRunButtonIdleText(configuredLimit, Boolean(targetRow));
+        const targetSuffix = adoptionTarget
+          ? ` (${formatAdoptionTargetSummary(getAdoptionTargetProgress(adoptionTarget))})`
+          : '';
+        updateRunProgress(
+          0,
+          0,
+          targetRow
+            ? 'This row is skipped or already cached.'
+            : `No uncached eligible rows remain${targetSuffix}.`,
+          'complete'
+        );
+        setRowProcessingControls(false);
+        debugLog('run complete: no eligible rows', { stats, adoptionTarget });
+        return;
+      }
+
+      const targetSuffixFor = (progress) =>
+        progress ? ` (${formatAdoptionTargetSummary(progress)})` : '';
+      const initialTargetProgress = adoptionTarget
+        ? getAdoptionTargetProgress(adoptionTarget)
+        : null;
+      if (button) {
+        button.textContent = initialTargetProgress
+          ? `Processing 0/${batch.length} (${initialTargetProgress.projected}/${initialTargetProgress.target} adoptions)...`
+          : `Processing 0/${batch.length} eligible rows...`;
+      }
       updateRunProgress(
         0,
-        0,
-        targetRow ? 'This row is skipped or already cached.' : 'No uncached eligible rows remain.',
-        'complete'
+        batch.length,
+        `Processing 0 of ${batch.length} eligible rows${targetSuffixFor(initialTargetProgress)}.`,
+        'running'
       );
-      setRowProcessingControls(false);
-      debugLog('run complete: no eligible rows', { stats });
-      return;
-    }
-
-    if (button) button.textContent = `Processing 0/${batch.length} eligible rows...`;
-    updateRunProgress(0, batch.length, `Processing 0 of ${batch.length} eligible rows.`, 'running');
-    const normalDelayMs = getRowDelaySeconds() * 1000;
-    let failedRows = 0;
-    let handledRows = 0;
-    let cancelled = false;
-    let stoppedAtAdoptionLimit = false;
-    for (let i = 0; i < batch.length; i += 1) {
-      if (rowProcessingCancelRequested) {
-        cancelled = true;
-        break;
-      }
-      const entry = batch[i];
-      let outcome;
-      try {
-        if (button) button.textContent = `Processing ${i + 1}/${batch.length} eligible rows...`;
-        updateRunProgress(
-          i,
-          batch.length,
-          `Processing row ${i + 1} of ${batch.length}...`,
-          'running'
-        );
-        outcome = await processRow(entry.row, i + 1, batch.length, trackers, entry, refreshCache);
-      } catch (error) {
+      const normalDelayMs = getRowDelaySeconds() * 1000;
+      let failedRows = 0;
+      let skippedRows = 0;
+      let lastSkipNote = '';
+      let handledRows = 0;
+      let cancelled = false;
+      let stoppedAtAdoptionLimit = false;
+      let stoppedAtAdoptionTarget = false;
+      for (let i = 0; i < batch.length; i += 1) {
         if (rowProcessingCancelRequested) {
           cancelled = true;
           break;
         }
-        try {
-          outcome = await retryRowAfterError(
-            error,
-            entry,
-            i + 1,
-            batch.length,
-            trackers,
-            refreshCache,
-            button
-          );
-        } catch (retryError) {
-          debugLog('row processing failed after retry', {
-            index: i + 1,
-            total: batch.length,
-            error: retryError
-          });
-          console.error('ANT adoption row processing failed after retry:', retryError);
-          setRowState(entry.row, `error: ${retryError.message || retryError}`, 'error');
-          failedRows += 1;
+        maybeRenewLock(i > 0);
+        const beforeRowTarget = adoptionTarget ? getAdoptionTargetProgress(adoptionTarget) : null;
+        if (beforeRowTarget?.reached) {
+          stoppedAtAdoptionTarget = true;
+          break;
         }
-      }
-      if (outcome?.cancelled) {
-        cancelled = true;
-        break;
-      }
-      if (outcome?.adoptionLimitReached) {
-        stoppedAtAdoptionLimit = true;
-        break;
-      }
-      handledRows = i + 1;
-      updateRunProgress(
-        handledRows,
-        batch.length,
-        `Handled ${handledRows} of ${batch.length} rows${failedRows ? `; ${failedRows} failed` : ''}.`,
-        failedRows ? 'error' : 'running'
-      );
-      if (rowProcessingCancelRequested) {
-        cancelled = true;
-        break;
-      }
-      const delayMs = outcome?.delayMs ?? normalDelayMs;
-      if (i < batch.length - 1 && delayMs > 0) {
-        debugLog('row delay start', { delayMs, nextIndex: i + 2, total: batch.length });
-        updateRunProgress(
-          i + 1,
-          batch.length,
-          `Handled ${i + 1} of ${batch.length}${failedRows ? `; ${failedRows} failed` : ''}; waiting before the next row...`,
-          failedRows ? 'error' : 'running'
-        );
-        const completedDelay = await sleepWithButtonCountdown(
-          delayMs,
-          button,
-          `(${i + 1}/${batch.length})`,
-          () => !rowProcessingCancelRequested
-        );
-        if (!completedDelay) {
+        const entry = batch[i];
+        let outcome;
+        try {
+          if (button) {
+            button.textContent = beforeRowTarget
+              ? `Processing ${i + 1}/${batch.length} (${beforeRowTarget.projected}/${beforeRowTarget.target} adoptions)...`
+              : `Processing ${i + 1}/${batch.length} eligible rows...`;
+          }
+          updateRunProgress(
+            i,
+            batch.length,
+            `Processing row ${i + 1} of ${batch.length}${targetSuffixFor(beforeRowTarget)}...`,
+            'running'
+          );
+          outcome = await processRow(entry.row, i + 1, batch.length, trackers, entry, refreshCache);
+        } catch (error) {
+          if (rowProcessingCancelRequested) {
+            cancelled = true;
+            break;
+          }
+          try {
+            outcome = await retryRowAfterError(
+              error,
+              entry,
+              i + 1,
+              batch.length,
+              trackers,
+              refreshCache,
+              button
+            );
+          } catch (retryError) {
+            debugLog('row processing failed after retry', {
+              index: i + 1,
+              total: batch.length,
+              error: retryError
+            });
+            debugConsole('error', 'ANT adoption row processing failed after retry:', retryError);
+            setRowState(entry.row, `error: ${retryError.message || retryError}`, 'error');
+            failedRows += 1;
+          }
+        }
+        if (outcome?.cancelled) {
           cancelled = true;
           break;
         }
+        if (outcome?.adoptionLimitReached) {
+          stoppedAtAdoptionLimit = true;
+          break;
+        }
+        handledRows = i + 1;
+        let skipNote = '';
+        if (outcome?.skipReason) {
+          skippedRows += 1;
+          const rowTitle =
+            entry.row.querySelector('a[href*="torrents.php?id="]')?.textContent?.trim() ||
+            (entry.torrentId ? `#${entry.torrentId}` : '');
+          skipNote = `; skipped${rowTitle ? ` ${rowTitle}` : ''} (${outcome.skipReason})`;
+          lastSkipNote = skipNote;
+        }
+        const afterRowTarget = adoptionTarget ? getAdoptionTargetProgress(adoptionTarget) : null;
+        updateRunProgress(
+          handledRows,
+          batch.length,
+          `Handled ${handledRows} of ${batch.length} rows${failedRows ? `; ${failedRows} failed` : ''}${targetSuffixFor(afterRowTarget)}${skipNote}.`,
+          failedRows ? 'error' : 'running'
+        );
+        if (rowProcessingCancelRequested) {
+          cancelled = true;
+          break;
+        }
+        if (afterRowTarget?.reached) {
+          stoppedAtAdoptionTarget = true;
+          break;
+        }
+        const delayMs = outcome?.delayMs ?? normalDelayMs;
+        if (i < batch.length - 1 && delayMs > 0) {
+          debugLog('row delay start', { delayMs, nextIndex: i + 2, total: batch.length });
+          updateRunProgress(
+            i + 1,
+            batch.length,
+            `Handled ${i + 1} of ${batch.length}${failedRows ? `; ${failedRows} failed` : ''}${targetSuffixFor(afterRowTarget)}${skipNote}; waiting ${Math.ceil(delayMs / 1000)}s before the next row...`,
+            failedRows ? 'error' : 'running'
+          );
+          const completedDelay = await sleepWithButtonCountdown(
+            delayMs,
+            button,
+            afterRowTarget
+              ? `(${i + 1}/${batch.length}; ${afterRowTarget.projected}/${afterRowTarget.target} adoptions)`
+              : `(${i + 1}/${batch.length})`,
+            () => {
+              maybeRenewLock();
+              return (
+                !rowProcessingCancelRequested &&
+                (!adoptionTarget || !getAdoptionTargetProgress(adoptionTarget).reached)
+              );
+            }
+          );
+          if (!completedDelay) {
+            if (rowProcessingCancelRequested) cancelled = true;
+            else stoppedAtAdoptionTarget = true;
+            break;
+          }
+        }
       }
-    }
 
-    if (button) {
-      button.textContent = getRunButtonIdleText(
-        limit,
-        Boolean(targetRow) || hasRemaining || cancelled || handledRows < batch.length
-      );
-    }
-    if (cancelled || stoppedAtAdoptionLimit) {
-      const reason = stoppedAtAdoptionLimit ? 'Stopped at ANT adoption limit' : 'Cancelled';
+      if (button) {
+        button.textContent = getRunButtonIdleText(
+          configuredLimit,
+          Boolean(targetRow) || hasRemaining || cancelled || handledRows < batch.length
+        );
+      }
+      if (stoppedAtAdoptionTarget && adoptionTarget) {
+        const progress = getAdoptionTargetProgress(adoptionTarget);
+        const summary =
+          progress.current >= progress.target
+            ? `Stopped: target adoption count reached (${formatAdoptionTargetSummary(progress)}) after ${handledRows} row${handledRows === 1 ? '' : 's'}${failedRows ? `; ${failedRows} failed` : ''}.`
+            : `Stopped: target adoption count (${progress.target}) will be reached when ${progress.pending} in-progress adoption${progress.pending === 1 ? '' : 's'} complete (${formatAdoptionTargetSummary(progress)}) after ${handledRows} row${handledRows === 1 ? '' : 's'}${failedRows ? `; ${failedRows} failed` : ''}.`;
+        updateRunProgress(handledRows, batch.length, summary, failedRows ? 'error' : 'complete');
+        debugLog('run complete: adoption target reached', {
+          ...progress,
+          rowCount: rows.length,
+          batchCount: batch.length,
+          handledRows,
+          failedRows,
+          stats
+        });
+        rowProcessingCancelRequested = false;
+        setRowProcessingControls(false);
+        return;
+      }
+      if (cancelled || stoppedAtAdoptionLimit) {
+        const reason = stoppedAtAdoptionLimit ? 'Stopped at ANT adoption limit' : 'Cancelled';
+        updateRunProgress(
+          handledRows,
+          batch.length,
+          `${reason} after ${handledRows} of ${batch.length} rows${failedRows ? `; ${failedRows} failed` : ''}.`,
+          stoppedAtAdoptionLimit ? 'stopped' : 'cancelled'
+        );
+        debugLog(stoppedAtAdoptionLimit ? 'run stopped at adoption limit' : 'run cancelled', {
+          rowCount: rows.length,
+          batchCount: batch.length,
+          handledRows,
+          failedRows,
+          stats
+        });
+        rowProcessingCancelRequested = false;
+        setRowProcessingControls(false);
+        return;
+      }
+      const finalTarget = adoptionTarget ? getAdoptionTargetProgress(adoptionTarget) : null;
+      const skippedSummary =
+        skippedRows === 1 && batch.length === 1
+          ? lastSkipNote
+          : skippedRows
+            ? `; ${skippedRows} skipped`
+            : '';
       updateRunProgress(
-        handledRows,
         batch.length,
-        `${reason} after ${handledRows} of ${batch.length} rows${failedRows ? `; ${failedRows} failed` : ''}.`,
-        stoppedAtAdoptionLimit ? 'stopped' : 'cancelled'
+        batch.length,
+        failedRows
+          ? `Finished with errors: ${batch.length} rows handled${skippedSummary}; ${failedRows} failed${targetSuffixFor(finalTarget)}.`
+          : hasRemaining
+            ? `Finished this batch: ${batch.length} rows handled${skippedSummary}. More eligible rows remain.`
+            : finalTarget
+              ? `Finished: ${batch.length} of ${batch.length} eligible rows handled${skippedSummary} (${formatAdoptionTargetSummary(finalTarget)}).`
+              : `Finished: ${batch.length} of ${batch.length} eligible rows handled${skippedSummary}.`,
+        failedRows ? 'error' : 'complete'
       );
-      debugLog(stoppedAtAdoptionLimit ? 'run stopped at adoption limit' : 'run cancelled', {
+      debugLog('run complete', {
         rowCount: rows.length,
         batchCount: batch.length,
-        handledRows,
         failedRows,
+        adoptionTarget: finalTarget,
         stats
       });
       rowProcessingCancelRequested = false;
       setRowProcessingControls(false);
-      return;
+    } finally {
+      globalThis.removeEventListener?.('pagehide', onPageHide);
+      if (lockAcquired) {
+        lockAcquired = false;
+        releaseRowProcessingLock(lockToken);
+      }
     }
-    updateRunProgress(
-      batch.length,
-      batch.length,
-      failedRows
-        ? `Finished with errors: ${batch.length} rows handled; ${failedRows} failed.`
-        : hasRemaining
-          ? `Finished this batch: ${batch.length} rows handled. More eligible rows remain.`
-          : `Finished: ${batch.length} of ${batch.length} eligible rows handled.`,
-      failedRows ? 'error' : 'complete'
-    );
-    debugLog('run complete', {
-      rowCount: rows.length,
-      batchCount: batch.length,
-      failedRows,
-      stats
-    });
-    rowProcessingCancelRequested = false;
-    setRowProcessingControls(false);
   }
 
   function startRowProcessing(targetRow) {
     return run(targetRow).catch((error) => {
-      console.error('ANT adoption row processing failed:', error);
+      debugConsole('error', 'ANT adoption row processing failed:', error);
       const button = document.querySelector('#ant-cross-seed-run');
       if (button) button.textContent = getRunButtonIdleText(getRowLimit(), true);
       rowProcessingCancelRequested = false;
@@ -9825,6 +11502,7 @@
 
   function addControls() {
     if (document.querySelector('#ant-cross-seed-toolbar')) return;
+    const isResurrection = isResurrectionListingView();
 
     const toolbar = document.createElement('div');
     toolbar.id = 'ant-cross-seed-toolbar';
@@ -9832,19 +11510,8 @@
     const scanButton = document.createElement('button');
     scanButton.id = 'ant-adoption-scan';
     scanButton.type = 'button';
-    scanButton.textContent = `Scan ${getScanPageCount()} adoption pages`;
+    scanButton.textContent = `Scan ${getScanPageCount()} ${getListingMode()} pages`;
     scanButton.addEventListener('click', () => startAdoptionScan(scanButton));
-
-    const bountyScanButton = document.createElement('button');
-    bountyScanButton.id = 'ant-adoption-scan-bounty';
-    bountyScanButton.type = 'button';
-    bountyScanButton.textContent = getBountyScanButtonText();
-    bountyScanButton.disabled = getMinimumBounty() <= 0;
-    bountyScanButton.title =
-      getMinimumBounty() > 0
-        ? `Scans bounty-descending pages until the first bounty below ${getMinimumBounty()}, up to ${MAX_SCAN_PAGES} pages.`
-        : 'Set Minimum bounty above zero in Settings to enable this scan.';
-    bountyScanButton.addEventListener('click', () => startAdoptionScan(bountyScanButton, true));
 
     const openLastScanButton = document.createElement('button');
     openLastScanButton.id = 'ant-adoption-open-last-scan';
@@ -9857,7 +11524,21 @@
     settings.textContent = 'Settings';
     settings.addEventListener('click', () => GM_config.open());
 
-    toolbar.append(scanButton, bountyScanButton, openLastScanButton);
+    toolbar.appendChild(scanButton);
+    if (!isResurrection) {
+      const bountyScanButton = document.createElement('button');
+      bountyScanButton.id = 'ant-adoption-scan-bounty';
+      bountyScanButton.type = 'button';
+      bountyScanButton.textContent = getBountyScanButtonText();
+      bountyScanButton.disabled = getMinimumBounty() <= 0;
+      bountyScanButton.title =
+        getMinimumBounty() > 0
+          ? `Scans bounty-descending pages until the first bounty below ${getMinimumBounty()}, up to ${MAX_SCAN_PAGES} pages.`
+          : 'Set Minimum bounty above zero in Settings to enable this scan.';
+      bountyScanButton.addEventListener('click', () => startAdoptionScan(bountyScanButton, true));
+      toolbar.appendChild(bountyScanButton);
+    }
+    toolbar.appendChild(openLastScanButton);
     if (isFilteredAdoptionView()) {
       const button = document.createElement('button');
       button.id = 'ant-cross-seed-run';
@@ -9887,6 +11568,12 @@
     const style = document.createElement('style');
     style.textContent = `
       ${EXCLUSION_CONTROL_CSS}
+      :root[data-ant-resurrection-view="1"] .box:has(> form.search_form[name="dead"]),
+      :root[data-ant-resurrection-view="1"] form.search_form[name="dead"],
+      :root[data-ant-resurrection-view="1"][data-ant-adoption-filtered-view="1"] .linkbox:has(a[href*="page="]) {
+        display: none !important;
+      }
+
       #ant-adoption-ready-notice {
         background: #b00020;
         border: 4px solid #ff5252;
@@ -10294,9 +11981,13 @@
     initializeAdoptionReadyView();
     return;
   }
-  if (!isAdoptionListingView()) return;
+  if (!isSupportedListingView()) return;
 
   let filteredAdoptionView = isFilteredAdoptionView();
+  if (isResurrectionListingView()) {
+    document.documentElement.dataset.antResurrectionView = '1';
+    hideNativeResurrectionSearch();
+  }
   const filteredViewStartedAt = filteredAdoptionView ? performanceNow() : null;
   if (filteredAdoptionView) lifecycleLog('filtered page initialization started');
   if (filteredAdoptionView && !restoreFilteredScanRows()) {

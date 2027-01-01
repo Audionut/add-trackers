@@ -1,6 +1,6 @@
 # ANT Adoption Finder Plus
 
-This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.2`.
+This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.3`.
 
 The userscript scans ANT adoption listings, builds a saved multi-page view, filters and sorts the collected rows, and searches enabled trackers using the ANT filename and any tracker-specific metadata they require. It can also send matching torrents to qui, monitor their progress, mark rows as Grabbed or Ignored, and optionally complete the ANT adoption flow.
 
@@ -26,7 +26,7 @@ Use this method when replacing `ant-adoption-finder.user.js` and you want to ret
 3. Do not delete or uninstall that installed script.
 4. Click inside the source editor, select all of the old source, and replace it with the complete contents of [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js).
 5. Save the same installed script entry, normally with `Ctrl+S` or the editor's Save command.
-6. Confirm that its metadata header now shows version `0.3.2`.
+6. Confirm that its metadata header now shows version `0.3.3`.
 7. Make sure only one enabled copy of **ANT - Adoption cross-seed finder** is installed.
 8. Refresh the ANT adoption page and open **Settings** to verify the retained values.
 
@@ -209,6 +209,8 @@ The progress display remains separate from the filter-panel header. **Cancel row
 
 The delay after a row skipped by ANT's availability, seeder, or Orbs check is 5 seconds. The normal row delay defaults to 60 seconds with a 30-second minimum. A Rows per button press value of `0` processes every uncached eligible visible row.
 
+When **Process until adoption count reached** is enabled, the toolbar run button switches from **Process next X adoption rows** to **Process until adoption count reached**. Starting a batch run queries ANT's User API (`GET /api.php?action=user&method=getuserinfo&type=id&user=<ANT user ID>`) using your ANT API key (requiring **User** access) to read your current `Adoptions` count, ignores **Rows per button press**, and stops processing new rows as soon as your current adoptions plus in-progress submissions will reach **Target adoption count**. Failed qui additions, failed ANT follow-ups, failed automatic adoption-ready pages, and skipped rows no longer count toward the target so the run continues until enough live adoptions are in progress.
+
 ## qui operation
 
 qui is optional. Without a configured qui endpoint and token, tracker searching and the Action selector still work.
@@ -290,47 +292,50 @@ Transient adoption-flow storage reads are retried on the same 10-second cadence 
 
 ### Scan and filter defaults
 
-| Setting                                |        Default | Meaning                                                                                                                                          |
-| -------------------------------------- | -------------: | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| ANT API key                            |          Empty | Anthelion API key with Search access (requires 2FA on ANT). Sent via the `X-API-Key` header for adoption scans and hidden when Settings opens.   |
-| Adoption pages to scan                 |           `10` | Maximum number of 100-result adoption API pages fetched by the fixed scan using offset pagination; maximum `30` (up to 3,000 results).           |
-| API request interval in seconds        |            `3` | Seconds between adoption API requests; minimum `2`. Each key can make up to 5 requests every 10 seconds.                                         |
-| Minimum bounty per GiB                 |       `200000` | Default bounty/GiB threshold.                                                                                                                    |
-| Include estimated revival bonus        |       Disabled | Uses the combined Orbs/GiB rate (from API `lastactivity` on scans) for the minimum filter and verifies live activity during processing.          |
-| Minimum bounty                         |            `0` | Default total-bounty threshold. Values above `0` also enable the bounty-limited scan button.                                                     |
-| Minimum combined Orbs                  |            `0` | Minimum bounty plus revival bonus during processing. Zero disables the minimum.                                                                  |
-| Maximum size in GiB                    |            `0` | Default maximum size; `0` means unlimited.                                                                                                       |
-| Media filters                          |          Empty | Multi-select Source, Extension, Codec, Audio, Subtitles, Resolution, Language and Release group. Supports Ignore selected or Only show selected. |
-| Hide rows below the bounty/GiB minimum |        Enabled | Applies the minimum bounty/GiB filter by default.                                                                                                |
-| Hide rows below the minimum bounty     |        Enabled | Applies Min bounty when it is greater than zero.                                                                                                 |
-| Hide rows above the maximum size       |        Enabled | Applies Max GiB when it is greater than zero.                                                                                                    |
-| Apply media filters                    |       Disabled | Applies selected media filters; empty categories remain inactive.                                                                                |
-| Combine media filters                  |       Disabled | Excludes only when all active Ignore categories match; all Only-show categories must still match.                                                |
-| Exclusion groups                       |          Empty | Excludes a row matching all selected categories in any group. Independent of Combine media filters.                                              |
-| Hide Ignored rows                      |       Disabled | Hides saved Ignored actions by default.                                                                                                          |
-| Hide Grabbed rows                      |       Disabled | Hides saved Grabbed actions by default.                                                                                                          |
-| Hide Not enough Orbs rows              |       Disabled | Hides saved Not enough Orbs actions by default.                                                                                                  |
-| Hide Already adopted rows              |       Disabled | Hides saved Already adopted actions by default.                                                                                                  |
-| Show only Grabbed rows                 |       Disabled | Shows Grabbed rows irrespective of all other filters when enabled.                                                                               |
-| Default sort field                     | `Bounty / GiB` | Initial filtered-page sort. Also supports Est. Orbs / GiB, Bounty, Size, Torrent, Listing Time, and Scan order.                                  |
-| Default sort direction                 |   `Descending` | Initial ascending or descending order.                                                                                                           |
-| Seeding filter                         |       All rows | Default seeding-state filter.                                                                                                                    |
-| Skip Trumpable rows                    |        Enabled | Hides and skips Trumpable rows.                                                                                                                  |
-| Skip torrents that now have seeders    |       Disabled | Skips torrents with one or more seeders on their current detail page.                                                                            |
-| Stop processing at ANT adoption limit  |        Enabled | Stops before processing a row when ANT reports your pending adoption limit.                                                                      |
-| Show per-row processing buttons        |       Disabled | Shows **Process this row** in the Action column on saved scans.                                                                                  |
+| Setting                                |        Default | Meaning                                                                                                                                                             |
+| -------------------------------------- | -------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ANT API key                            |          Empty | Anthelion API key with Search access for scans and User access for adoption target mode (requires 2FA on ANT). Sent via `X-API-Key` and hidden when Settings opens. |
+| ANT user ID                            |          Empty | Numeric Anthelion user ID used with the User API to read your current `Adoptions` count when adoption target mode is enabled.                                       |
+| Adoption pages to scan                 |           `10` | Maximum number of 100-result adoption API pages fetched by the fixed scan using offset pagination; maximum `30` (up to 3,000 results).                              |
+| API request interval in seconds        |            `3` | Seconds between adoption API requests; minimum `2`. Each key can make up to 5 requests every 10 seconds.                                                            |
+| Minimum bounty per GiB                 |       `200000` | Default bounty/GiB threshold.                                                                                                                                       |
+| Include estimated revival bonus        |       Disabled | Uses the combined Orbs/GiB rate (from API `lastactivity` on scans) for the minimum filter and verifies live activity during processing.                             |
+| Minimum bounty                         |            `0` | Default total-bounty threshold. Values above `0` also enable the bounty-limited scan button.                                                                        |
+| Minimum combined Orbs                  |            `0` | Minimum bounty plus revival bonus during processing. Zero disables the minimum.                                                                                     |
+| Maximum size in GiB                    |            `0` | Default maximum size; `0` means unlimited.                                                                                                                          |
+| Media filters                          |          Empty | Multi-select Source, Extension, Codec, Audio, Subtitles, Resolution, Language and Release group. Supports Ignore selected or Only show selected.                    |
+| Hide rows below the bounty/GiB minimum |        Enabled | Applies the minimum bounty/GiB filter by default.                                                                                                                   |
+| Hide rows below the minimum bounty     |        Enabled | Applies Min bounty when it is greater than zero.                                                                                                                    |
+| Hide rows above the maximum size       |        Enabled | Applies Max GiB when it is greater than zero.                                                                                                                       |
+| Apply media filters                    |       Disabled | Applies selected media filters; empty categories remain inactive.                                                                                                   |
+| Combine media filters                  |       Disabled | Excludes only when all active Ignore categories match; all Only-show categories must still match.                                                                   |
+| Exclusion groups                       |          Empty | Excludes a row matching all selected categories in any group. Independent of Combine media filters.                                                                 |
+| Hide Ignored rows                      |       Disabled | Hides saved Ignored actions by default.                                                                                                                             |
+| Hide Grabbed rows                      |       Disabled | Hides saved Grabbed actions by default.                                                                                                                             |
+| Hide Not enough Orbs rows              |       Disabled | Hides saved Not enough Orbs actions by default.                                                                                                                     |
+| Hide Already adopted rows              |       Disabled | Hides saved Already adopted actions by default.                                                                                                                     |
+| Show only Grabbed rows                 |       Disabled | Shows Grabbed rows irrespective of all other filters when enabled.                                                                                                  |
+| Default sort field                     | `Bounty / GiB` | Initial filtered-page sort. Also supports Est. Orbs / GiB, Bounty, Size, Torrent, Listing Time, and Scan order.                                                     |
+| Default sort direction                 |   `Descending` | Initial ascending or descending order.                                                                                                                              |
+| Seeding filter                         |       All rows | Default seeding-state filter.                                                                                                                                       |
+| Skip Trumpable rows                    |        Enabled | Hides and skips Trumpable rows.                                                                                                                                     |
+| Skip torrents that now have seeders    |       Disabled | Skips torrents with one or more seeders on their current detail page.                                                                                               |
+| Stop processing at ANT adoption limit  |        Enabled | Stops before processing a row when ANT reports your pending adoption limit.                                                                                         |
+| Show per-row processing buttons        |       Disabled | Shows **Process this row** in the Action column on saved scans.                                                                                                     |
 
 ### Processing and cache
 
-| Setting                        |              Default | Meaning                                                                                                                       |
-| ------------------------------ | -------------------: | ----------------------------------------------------------------------------------------------------------------------------- |
-| Delay between rows in seconds  |                 `60` | Normal row delay with a minimum of 30 seconds. A row skipped after the ANT check uses a five-second delay.                    |
-| Rows per button press          |                  `0` | `0` means all uncached eligible visible rows.                                                                                 |
-| Cache all lookup results       |              Enabled | Stores ANT metadata, tracker and qui results, row completion data, and tracker icon data.                                     |
-| Load cache status on page load |             Disabled | Restores cached processing detail after the initial render. Rows with saved actions still show their status when this is off. |
-| Tracker processing scope       | All enabled trackers | Restricts a run to one tracker when needed.                                                                                   |
-| Refresh scoped tracker cache   |             Disabled | Rechecks the current tracker scope during this page session.                                                                  |
-| Debug logging                  |             Disabled | Writes request, matching, cache, and qui details to the browser console. Repeated message types and payload sizes are capped. |
+| Setting                              |              Default | Meaning                                                                                                                                                            |
+| ------------------------------------ | -------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Delay between rows in seconds        |                 `60` | Normal row delay with a minimum of 30 seconds. A row skipped after the ANT check uses a five-second delay.                                                         |
+| Rows per button press                |                  `0` | `0` means all uncached eligible visible rows. Ignored when Process until adoption count reached is enabled.                                                        |
+| Process until adoption count reached |             Disabled | Checks your ANT `Adoptions` count via the User API and stops processing rows once current adoptions plus in-progress submissions will reach Target adoption count. |
+| Target adoption count                |                  `0` | Total ANT `Adoptions` count to reach when Process until adoption count reached is enabled.                                                                         |
+| Cache all lookup results             |              Enabled | Stores ANT metadata, tracker and qui results, row completion data, and tracker icon data.                                                                          |
+| Load cache status on page load       |             Disabled | Restores cached processing detail after the initial render. Rows with saved actions still show their status when this is off.                                      |
+| Tracker processing scope             | All enabled trackers | Restricts a run to one tracker when needed.                                                                                                                        |
+| Refresh scoped tracker cache         |             Disabled | Rechecks the current tracker scope during this page session.                                                                                                       |
+| Debug logging                        |             Disabled | Enables all script console logging: lifecycle timings, warnings, errors, and capped request, matching, cache, and qui details.                                     |
 
 **Clean site lookup cache** removes tracker/qui lookup and row-completion caches. **Clean ANT cache** removes cached ANT detail metadata and legacy filename data. The saved actions and saved multi-page scan have separate controls.
 
@@ -383,7 +388,7 @@ The script stores several kinds of data independently:
 
 Refreshing the filtered page reconstructs it from the saved scan, reapplies the global filter defaults, and restores saved actions. The scan stores derived filter metadata, and the first render inserts only rows that match the current filters. Rows excluded by those filters stay in memory. When a page setting is loosened, only deferred rows that now pass every filter are inserted; **Show all** inserts all remaining rows. Cached processing UI is restored in one direct snapshot pass, including for rows revealed later, without timer-throttled chunk waits. With caching enabled, the page restores status for rows with saved actions automatically. Enable **Load cache status on page load** to restore processing detail for every visible row that has a snapshot. When a snapshot is missing, available indexed tracker matches can still be displayed under the same page-load restoration rules.
 
-The script always writes a small set of lifecycle timing messages to the browser console, independently of **Debug logging**. These report saved-scan decoding, stored-row validation, visible-row HTML parsing, row restoration, decoration, sorting, filtering, initial rendering, and deferred cache restoration. Every message includes an ISO timestamp, time since filtered-page initialization, time since the previous lifecycle message, and a sequence number. The `adoption filter update presented` message is emitted after two animation frames, so its duration includes browser layout and paint work that synchronous filtering measurements cannot see.
+When **Debug logging** is enabled, the script also writes lifecycle timing messages to the browser console. These report saved-scan decoding, stored-row validation, visible-row HTML parsing, row restoration, decoration, sorting, filtering, initial rendering, and deferred cache restoration. Every message includes an ISO timestamp, time since filtered-page initialization, time since the previous lifecycle message, and a sequence number. The `adoption filter update presented` message is emitted after two animation frames, so its duration includes browser layout and paint work that synchronous filtering measurements cannot see.
 
 The main release group filter is saved as you change it. Use **Save page settings globally** to keep other page filter edits for later scans.
 

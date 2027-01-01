@@ -67,6 +67,7 @@ const instrumented = source
     addControls,
     addRunProgressDisplay,
     applyAdoptionFilters,
+    arrangeSettingsPanel,
     addAdoptionReadyNotice,
     buildAdoptionReadyUrl,
     buildExcludeRegexes,
@@ -80,6 +81,7 @@ const instrumented = source
     consumeAdoptionReadyMarker,
     createAdoptionReadyMarker,
     decorateAdoptionRows,
+    fetchAntUserAdoptionCount,
     findBestquiAddJobMatch,
     findVerifiedquiAddJobMatch,
     findVerifiedAntquiItem,
@@ -94,6 +96,8 @@ const instrumented = source
     getDefaultAdoptionFilterState,
     getAdoptionFilterResult,
     getAdoptionRowMetadata,
+    getAdoptionTargetProgress,
+    getRunButtonIdleText,
     getCachedRowProcessingData,
     getCachedIconDataUrl,
     getCachedRowStatusRestoreQueue() { return cachedRowStatusRestoreQueue; },
@@ -116,6 +120,7 @@ const instrumented = source
     loadCachedRowStatusesOnPageLoad,
     markAdoptionRowGrabbed,
     markAdoptionRowIgnored,
+    unignoreVisibleIgnoredRows,
     markRowProcessingComplete,
     maskSensitiveConfigFields,
     maybeAutoTriggerAdoption,
@@ -140,15 +145,26 @@ const instrumented = source
     clearAdoptionActions,
     ensureAdoptionColumns,
     queryqui,
+    recordAdoptionReadyOutcome,
     redactDebugUrl,
     releaseAdoptionReadyFlow,
     refreshAdoptionViewFromSettings,
     requestRowProcessingCancellation,
     resetFilteredScanCache() {
+      filteredScanCachedKey = null;
       filteredScanCachedRaw = undefined;
       filteredScanCachedValue = null;
       filteredScanLegacyCacheChecked = false;
     },
+    getAdoptionReleaseGroup,
+    hideNativeResurrectionSearch,
+    removeResurrectionScanPagination,
+    isResurrectionListingView,
+    parseScannedResurrectionPageHtml,
+    readRowProcessingLockRecord,
+    releaseRowProcessingLock,
+    scanResurrectionPages,
+    tryClaimRowProcessingLock,
     resetAntApiPacing() {
       nextAntApiRequestAt = 0;
       antApiRetryAfterAt = 0;
@@ -177,6 +193,9 @@ const instrumented = source
     schedulequiCrossSeedFollowup,
     searchAntquiCandidates,
     searchquiJobCandidates,
+    searchAvistazTracker,
+    avistazMatchToResult,
+    normalizeAvistazFilename,
     searchBhd,
     searchHdb,
     searchPtp,
@@ -729,16 +748,33 @@ function queueAntTorrentPage(
     seeders = '0',
     age = '2 days ago',
     files = [],
-    root = ''
+    root = '',
+    trumpableReason = '',
+    summaryTrumpable = false
   } = {}
 ) {
   const summary = {
+    querySelector(selector) {
+      if (selector === '.tl_trumpable' && summaryTrumpable) {
+        return { textContent: 'Trumpable' };
+      }
+      return null;
+    },
     querySelectorAll(selector) {
       assert.equal(selector, ':scope > td.number_column');
       return ['2.31 GiB', '32', seeders, '7'].map((textContent) => ({ textContent }));
     }
   };
   const details = {
+    querySelector(selector) {
+      if (selector === '.tl_trumpable' && trumpableReason) {
+        return {
+          textContent: 'Trumpable reason',
+          parentNode: { textContent: `Trumpable reason: ${trumpableReason}` }
+        };
+      }
+      return null;
+    },
     querySelectorAll(selector) {
       if (selector === 'button') {
         return adoptable && pendingAdoptions === null
@@ -2360,6 +2396,125 @@ test('a throttled countdown uses elapsed time when the tab wakes up', async () =
   } finally {
     context.setTimeout = previousTimer;
     nowOverride = previousNow;
+  }
+});
+
+test('sleepWithButtonCountdown finishes via requestAnimationFrame fallback if setTimeout stalls', async () => {
+  const previousNow = nowOverride;
+  const previousTimer = context.setTimeout;
+  const previousRaf = context.requestAnimationFrame;
+  const previousCancelRaf = context.cancelAnimationFrame;
+  const button = { textContent: '' };
+  const labels = [];
+  try {
+    nowOverride = 1000;
+    context.setTimeout = () => 1;
+    context.cancelAnimationFrame = () => {};
+    context.requestAnimationFrame = (callback) => {
+      queueMicrotask(() => {
+        nowOverride += 1000;
+        labels.push(button.textContent);
+        callback();
+      });
+      return 1;
+    };
+    assert.equal(await api.sleepWithButtonCountdown(2000, button, '(1/20)'), true);
+    assert.deepEqual(labels, ['Waiting 2s (1/20)...', 'Waiting 1s (1/20)...']);
+  } finally {
+    context.setTimeout = previousTimer;
+    context.requestAnimationFrame = previousRaf;
+    context.cancelAnimationFrame = previousCancelRaf;
+    nowOverride = previousNow;
+  }
+});
+
+test('qui polling and zero-delay cross-seed follow-up run via requestAnimationFrame fallback when setTimeout stalls', async () => {
+  const previousNow = nowOverride;
+  const previousTimer = context.setTimeout;
+  const previousRaf = context.requestAnimationFrame;
+  const previousCancelRaf = context.cancelAnimationFrame;
+  const previousRequest = context.GM_xmlhttpRequest;
+  const previousBase = configValues.get('qui_base_url');
+  const previousToken = configValues.get('qui_token');
+  const previousAuto = configValues.get('qui_auto_trigger_adoption');
+  const previousDelay = configValues.get('qui_cross_seed_followup_delay_seconds');
+  const frames = new Map();
+  let nextFrameId = 1;
+  const requested = [];
+  try {
+    nowOverride = 10000;
+    context.setTimeout = () => 1;
+    context.requestAnimationFrame = (callback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    };
+    context.cancelAnimationFrame = (id) => {
+      frames.delete(id);
+    };
+    configValues.set('qui_base_url', 'http://localhost:7476');
+    configValues.set('qui_token', 'token');
+    configValues.set('qui_auto_trigger_adoption', true);
+    configValues.set('qui_cross_seed_followup_delay_seconds', 0);
+    context.GM_xmlhttpRequest = (options) => {
+      requested.push(options.url);
+      queueMicrotask(() => options.onload({ status: 200, responseText: '[]' }));
+    };
+
+    const runFrames = () => {
+      const pending = [...frames.entries()];
+      frames.clear();
+      for (const [, callback] of pending) callback();
+    };
+
+    api.clearquiAddJobs();
+    api.setquiAddJob('stalled-poll', {
+      filename: 'Stalled.mkv',
+      progress: 0,
+      row: createRow(),
+      site: 'PTP',
+      state: 'downloading'
+    });
+    api.schedulequiAddPolling(nowOverride);
+    assert.equal(frames.size, 1);
+    nowOverride += 5000;
+    runFrames();
+    await new Promise(setImmediate);
+    assert.ok(requested.length > 0);
+    api.stopquiAddPolling();
+    assert.equal(frames.size, 0);
+
+    const beforeFollowupRequests = requested.length;
+    api.setquiAddJob('stalled-followup', {
+      filename: 'Followup.mkv',
+      followUpScheduled: false,
+      followUpStatus: '',
+      progress: 100,
+      row: createRow(),
+      site: 'PTP',
+      state: 'uploading'
+    });
+    api.schedulequiCrossSeedFollowup('stalled-followup');
+    assert.equal(frames.size, 1);
+    runFrames();
+    await new Promise(setImmediate);
+    assert.ok(requested.length > beforeFollowupRequests);
+  } finally {
+    api.stopquiAddPolling();
+    api.clearquiAddJobs();
+    context.setTimeout = previousTimer;
+    context.requestAnimationFrame = previousRaf;
+    context.cancelAnimationFrame = previousCancelRaf;
+    context.GM_xmlhttpRequest = previousRequest;
+    nowOverride = previousNow;
+    if (previousBase === undefined) configValues.delete('qui_base_url');
+    else configValues.set('qui_base_url', previousBase);
+    if (previousToken === undefined) configValues.delete('qui_token');
+    else configValues.set('qui_token', previousToken);
+    if (previousAuto === undefined) configValues.delete('qui_auto_trigger_adoption');
+    else configValues.set('qui_auto_trigger_adoption', previousAuto);
+    if (previousDelay === undefined) configValues.delete('qui_cross_seed_followup_delay_seconds');
+    else configValues.set('qui_cross_seed_followup_delay_seconds', previousDelay);
   }
 });
 
@@ -5748,6 +5903,7 @@ test('filter lifecycle logging measures through browser presentation', () => {
   const previousConsole = context.console;
   const previousHref = context.location.href;
   const previousRequestAnimationFrame = context.requestAnimationFrame;
+  const previousDebug = configValues.get('debug_logging');
   const frameCallbacks = [];
   const lifecycleMessages = [];
   context.console = {
@@ -5763,6 +5919,7 @@ test('filter lifecycle logging measures through browser presentation', () => {
     return frameCallbacks.length;
   };
   configValues.set('use_cache', false);
+  configValues.set('debug_logging', true);
   filterRows = [createRow()];
   api.setFilterState({
     ...api.getDefaultAdoptionFilterState(),
@@ -5792,6 +5949,8 @@ test('filter lifecycle logging measures through browser presentation', () => {
     context.location.href = previousHref;
     context.requestAnimationFrame = previousRequestAnimationFrame;
     configValues.delete('use_cache');
+    if (previousDebug === undefined) configValues.delete('debug_logging');
+    else configValues.set('debug_logging', previousDebug);
     api.setFilterState(null);
     filterRows = [];
   }
@@ -8931,5 +9090,1391 @@ test('legacy adoption-ready markers cannot authorize adoption without the new fo
   } finally {
     storage.delete(key);
     context.location.href = previousHref;
+  }
+});
+
+test('adoption target mode updates the run button text and validates user API adoption counts', async () => {
+  const previous = new Map(
+    ['ant_api_key', 'ant_user_id', 'row_limit', 'use_adoption_target', 'target_adoption_count'].map(
+      (key) => [key, configValues.get(key)]
+    )
+  );
+  const runButton = { textContent: '' };
+  documentNodes.set('#ant-cross-seed-run', runButton);
+  const previousPageCount = pageRequests.length;
+  try {
+    configValues.set('row_limit', 15);
+    configValues.set('use_adoption_target', false);
+    configValues.set('target_adoption_count', 0);
+    assert.equal(api.getRunButtonIdleText(15, true), 'Process next 15 adoption rows');
+
+    configValues.set('use_adoption_target', true);
+    assert.equal(api.getRunButtonIdleText(15, true), 'Process until adoption count reached');
+    configValues.set('target_adoption_count', 25);
+    assert.equal(api.getRunButtonIdleText(15, true), 'Process until adoption count reached (25)');
+    api.refreshAdoptionViewFromSettings();
+    assert.equal(runButton.textContent, 'Process until adoption count reached (25)');
+
+    configValues.set('ant_api_key', '');
+    configValues.set('ant_user_id', '');
+    await assert.rejects(() => api.fetchAntUserAdoptionCount(), /ANT API key.*User access/);
+
+    configValues.set('ant_api_key', 'secret-user-key');
+    await assert.rejects(() => api.fetchAntUserAdoptionCount(), /numeric ANT user ID/);
+
+    configValues.set('ant_user_id', '1646');
+    api.resetAntApiPacing();
+    requestResponses = [
+      { status: 403, responseText: JSON.stringify({ status: 'failure', error: 'forbidden' }) }
+    ];
+    await assert.rejects(() => api.fetchAntUserAdoptionCount(), /ensure it has User access/);
+
+    api.resetAntApiPacing();
+    requestResponses = [
+      { status: 200, responseText: JSON.stringify({ status: 'success', response: {} }) }
+    ];
+    await assert.rejects(() => api.fetchAntUserAdoptionCount(), /valid Adoptions count/);
+
+    api.resetAntApiPacing();
+    requestResponses = [
+      {
+        status: 200,
+        responseText: JSON.stringify({
+          status: 'success',
+          response: { ID: 1646, Username: 'Kitty', Adoptions: 18 }
+        })
+      }
+    ];
+    const count = await api.fetchAntUserAdoptionCount();
+    assert.equal(count, 18);
+    const req = pageRequests.slice(previousPageCount).at(-1);
+    assert.equal(
+      req.url,
+      'https://anthelion.me/api.php?action=user&method=getuserinfo&type=id&user=1646'
+    );
+    assert.equal(req.headers['X-API-Key'], 'secret-user-key');
+  } finally {
+    documentNodes.delete('#ant-cross-seed-run');
+    requestResponses = [];
+    api.resetAntApiPacing();
+    for (const [key, value] of previous) {
+      if (value === undefined) configValues.delete(key);
+      else configValues.set(key, value);
+    }
+  }
+});
+
+test('adoption target mode stops once current adoptions plus active submissions reach target and replaces failed ones', async () => {
+  const previous = new Map(
+    [
+      'ant_api_key',
+      'ant_user_id',
+      'row_limit',
+      'row_delay_seconds',
+      'use_adoption_target',
+      'target_adoption_count'
+    ].map((key) => [key, configValues.get(key)])
+  );
+  const previousRows = filterRows;
+  const previousCollect = context.__collectBatchRowsTestOverride;
+  const previousProcess = context.__processRowTestOverride;
+  const previousNow = nowOverride;
+  const runButton = { textContent: '', disabled: false };
+  const progressText = { textContent: '' };
+  const progressBar = { value: 0, max: 0 };
+  const progressDisplay = {
+    dataset: {},
+    querySelector(selector) {
+      if (selector === 'progress') return progressBar;
+      if (selector === '.ant-cross-seed-progress-text') return progressText;
+      return null;
+    }
+  };
+  documentNodes.set('#ant-cross-seed-run', runButton);
+  documentNodes.set('#ant-cross-seed-progress', progressDisplay);
+  try {
+    nowOverride = 10000;
+    configValues.set('ant_api_key', 'secret-user-key');
+    configValues.set('ant_user_id', '1646');
+    configValues.set('row_limit', 1);
+    configValues.set('row_delay_seconds', 30);
+    configValues.set('use_adoption_target', true);
+    configValues.set('target_adoption_count', 20);
+    api.clearquiAddJobs();
+    storage.delete('ant-adoption-filename-cross-seed:adoption-ready-outcomes-v1');
+
+    // Already adopted before baseline (must not double-count), failed job, and 1 active in-flight job.
+    api.recordAdoptionReadyOutcome('prior-adopted-token', 'adopted');
+    api.recordAdoptionReadyOutcome('prior-failed-token', 'failed');
+    api.setquiAddJob('prior-adopted', {
+      key: 'prior-adopted',
+      torrentId: '9001',
+      adoptionReadyToken: 'prior-adopted-token',
+      progress: 100,
+      state: 'stalledUP',
+      followUpStatus: 'added'
+    });
+    api.setquiAddJob('prior-failed', {
+      key: 'prior-failed',
+      torrentId: '9002',
+      adoptionReadyToken: 'prior-failed-token',
+      progress: 100,
+      state: 'stalledUP',
+      followUpStatus: 'added'
+    });
+    api.setquiAddJob('prior-recheck-failed', {
+      key: 'prior-recheck-failed',
+      torrentId: '9003',
+      progress: 100,
+      state: 'stalledUP',
+      followUpStatus: 'failed'
+    });
+    api.setquiAddJob('existing-inflight', {
+      key: 'existing-inflight',
+      torrentId: '9004',
+      progress: 40,
+      state: 'downloading'
+    });
+    // Duplicate job for the same torrentId must only count once.
+    api.setquiAddJob('existing-inflight-dup', {
+      key: 'existing-inflight-dup',
+      torrentId: '9004',
+      progress: 40,
+      state: 'downloading'
+    });
+
+    nowOverride = 20000;
+    const rows = ['101', '102', '103', '104'].map((id) => createBatchRow(id));
+    filterRows = rows;
+    let observedLimit = null;
+    context.__collectBatchRowsTestOverride = (allRows, trackers, limit) => {
+      observedLimit = limit;
+      return {
+        batch: allRows.map((row) => ({
+          row,
+          torrentId: row.dataset.antAdoptionTorrentId,
+          groupId: '1',
+          trackers
+        })),
+        stats: { rowCount: allRows.length, eligibleTotal: allRows.length }
+      };
+    };
+
+    const processedIds = [];
+    const seenProgress = [];
+    context.__processRowTestOverride = async (_row, _idx, _total, _trackers, entry) => {
+      processedIds.push(entry.torrentId);
+      seenProgress.push(progressText.textContent);
+      if (entry.torrentId === '101') {
+        api.setquiAddJob('job-101', {
+          key: 'job-101',
+          torrentId: '101',
+          progress: 10,
+          state: 'downloading'
+        });
+      } else if (entry.torrentId === '102') {
+        // Simulate job-101 failing its ANT recheck while row 102 submits a new job.
+        api.getquiAddJob('job-101').followUpStatus = 'failed';
+        api.setquiAddJob('job-102', {
+          key: 'job-102',
+          torrentId: '102',
+          adoptionReadyToken: 'adopted-during-run',
+          progress: 100,
+          state: 'stalledUP',
+          followUpStatus: 'added'
+        });
+        nowOverride += 1000;
+        api.recordAdoptionReadyOutcome('adopted-during-run', 'adopted');
+      } else if (entry.torrentId === '103') {
+        api.setquiAddJob('job-103', {
+          key: 'job-103',
+          torrentId: '103',
+          progress: 5,
+          state: 'downloading'
+        });
+      }
+      return { delayMs: 0 };
+    };
+
+    // Baseline 17 + 1 existing in-flight (9004) = 18; needs 2 more.
+    // Row 101 adds 1 (19); row 102 adds 1 (adopted during run) while 101 fails (still 19);
+    // Row 103 adds 1 (20) -> stops immediately before row 104!
+    api.resetAntApiPacing();
+    requestResponses = [
+      {
+        status: 200,
+        responseText: JSON.stringify({ status: 'success', response: { ID: 1646, Adoptions: 17 } })
+      }
+    ];
+    await api.run();
+
+    assert.equal(observedLimit, 0);
+    assert.deepEqual(processedIds, ['101', '102', '103']);
+    assert.match(seenProgress[0], /Current adoptions: 17\/20, 1 in progress, 2 more to process/);
+    assert.match(seenProgress[1], /Current adoptions: 17\/20, 2 in progress, 1 more to process/);
+    assert.match(seenProgress[2], /Current adoptions: 18\/20, 1 in progress, 1 more to process/);
+    assert.equal(progressDisplay.dataset.state, 'complete');
+    assert.match(
+      progressText.textContent,
+      /target adoption count \(20\) will be reached when 2 in-progress adoptions complete \(Current adoptions: 18\/20, 2 in progress, 0 more to process\)/
+    );
+
+    // Starting another run when current + in-flight already reaches 20 stops before processing any rows.
+    processedIds.length = 0;
+    nowOverride += 1000;
+    api.resetAntApiPacing();
+    requestResponses = [
+      {
+        status: 200,
+        responseText: JSON.stringify({ status: 'success', response: { ID: 1646, Adoptions: 18 } })
+      }
+    ];
+    await api.run();
+    assert.deepEqual(processedIds, []);
+    assert.match(progressText.textContent, /will be reached when 2 in-progress adoptions complete/);
+
+    // Single-row manual processing bypasses adoption target mode.
+    await api.run(rows[3]);
+    assert.deepEqual(processedIds, ['104']);
+  } finally {
+    api.clearquiAddJobs();
+    storage.delete('ant-adoption-filename-cross-seed:adoption-ready-outcomes-v1');
+    documentNodes.delete('#ant-cross-seed-run');
+    documentNodes.delete('#ant-cross-seed-progress');
+    filterRows = previousRows;
+    context.__collectBatchRowsTestOverride = previousCollect;
+    context.__processRowTestOverride = previousProcess;
+    nowOverride = previousNow;
+    requestResponses = [];
+    api.resetAntApiPacing();
+    for (const [key, value] of previous) {
+      if (value === undefined) configValues.delete(key);
+      else configValues.set(key, value);
+    }
+  }
+});
+
+test('settings panel arranges every field into grouped sections with collapsible advanced blocks and leaves ANT user ID unmasked', () => {
+  const previousKey = configValues.get('ant_api_key');
+  const previousUser = configValues.get('ant_user_id');
+  const previousFields = context.GM_config.fields;
+  const fieldNames = Object.keys(
+    source
+      .match(/const fields = \{([\s\S]*?)\n  \};\n\n  const SENSITIVE_CONFIG_FIELDS/)?.[1]
+      .split('\n')
+      .reduce((acc, line) => {
+        const match = line.match(/^    ([a-z0-9_]+):/);
+        if (match) acc[match[1]] = true;
+        return acc;
+      }, {}) || {}
+  );
+  assert.ok(fieldNames.length > 50);
+
+  const root = context.document.createElement('div');
+  root.id = 'ANTAdoptionFilenameCrossSeedConfig';
+  const buttons = context.document.createElement('div');
+  buttons.id = 'ANTAdoptionFilenameCrossSeedConfig_buttons_holder';
+  buttons.before = (node) => {
+    node.parentNode = root;
+    root.children.splice(root.children.indexOf(buttons), 0, node);
+  };
+  root.appendChild(buttons);
+
+  const mockFields = {};
+  for (const name of fieldNames) {
+    const wrapper = context.document.createElement('div');
+    wrapper.classList = { toggle() {} };
+    const node = context.document.createElement('input');
+    node.type = 'text';
+    node.value = '';
+    mockFields[name] = { wrapper, node };
+  }
+  context.GM_config.fields = mockFields;
+  const doc = {
+    createElement: (tag) => context.document.createElement(tag),
+    querySelector: (selector) => {
+      if (selector === '#ANTAdoptionFilenameCrossSeedConfig') return root;
+      if (selector === '#ANTAdoptionFilenameCrossSeedConfig_buttons_holder') return buttons;
+      return null;
+    }
+  };
+  try {
+    api.arrangeSettingsPanel(doc);
+    const placedFields = [];
+    const advancedDetails = [];
+    const visit = (node) => {
+      if (node.dataset?.configField) placedFields.push(node.dataset.configField);
+      if (
+        String(node.tagName || '').toLowerCase() === 'details' &&
+        String(node.className).includes('ant-config-advanced')
+      ) {
+        advancedDetails.push(node);
+      }
+      for (const child of node.children || []) visit(child);
+    };
+    visit(root);
+
+    assert.equal(placedFields.length, fieldNames.length);
+    assert.deepEqual(new Set(placedFields), new Set(fieldNames));
+    assert.equal(advancedDetails.length, 2);
+    assert.ok(advancedDetails.every((el) => !el.open));
+    const advancedFieldNames = new Set();
+    const collectAdvancedFields = (node) => {
+      if (node.dataset?.configField) advancedFieldNames.add(node.dataset.configField);
+      for (const child of node.children || []) collectAdvancedFields(child);
+    };
+    for (const details of advancedDetails) collectAdvancedFields(details);
+    for (const field of [
+      'scan_delay_seconds',
+      'use_estimated_orbs_per_gib',
+      'stop_at_adoption_limit',
+      'row_delay_seconds',
+      'tracker_scope'
+    ]) {
+      assert.ok(advancedFieldNames.has(field), `expected ${field} inside an advanced section`);
+    }
+
+    configValues.set('ant_api_key', 'secret-api-key');
+    configValues.set('ant_user_id', '1646');
+    api.maskSensitiveConfigFields(doc);
+    assert.equal(mockFields.ant_api_key.node.type, 'password');
+    assert.equal(mockFields.ant_user_id.node.type, 'text');
+    assert.equal(mockFields.ant_user_id.node.value, '');
+  } finally {
+    context.GM_config.fields = previousFields;
+    if (previousKey === undefined) configValues.delete('ant_api_key');
+    else configValues.set('ant_api_key', previousKey);
+    if (previousUser === undefined) configValues.delete('ant_user_id');
+    else configValues.set('ant_user_id', previousUser);
+  }
+});
+
+test('AvistaZ, CinemaZ, and PHD authenticate, search by IMDb ID, and match space-separated extensionless filenames', async () => {
+  const keys = [
+    'avistaz',
+    'avistaz_user',
+    'avistaz_pass',
+    'avistaz_pid',
+    'avistaz_token',
+    'cinemaz',
+    'cinemaz_token',
+    'phd',
+    'phd_user',
+    'phd_pass',
+    'phd_pid',
+    'phd_token'
+  ];
+  const previous = new Map(keys.map((key) => [key, configValues.get(key)]));
+  const metadata = {
+    filename: 'Oldboy.2003.1080p.BluRay.H.264-GRP.mkv',
+    files: [
+      {
+        name: 'Oldboy.2003.1080p.BluRay.H.264-GRP.mkv',
+        path: 'Oldboy.2003.1080p.BluRay.H.264-GRP.mkv',
+        size: 1000
+      }
+    ],
+    imdbId: 'tt0364569',
+    rootFolder: ''
+  };
+  try {
+    const definitions = api.getTrackerDefinitions();
+    const avistaz = definitions.find((tracker) => tracker.site === 'AvistaZ');
+    const cinemaz = definitions.find((tracker) => tracker.site === 'CinemaZ');
+    const phd = definitions.find((tracker) => tracker.site === 'PHD');
+    assert.ok(avistaz && cinemaz && phd);
+
+    configValues.set('avistaz', true);
+    configValues.set('avistaz_user', 'user1');
+    configValues.set('avistaz_pass', 'pass1');
+    configValues.set('avistaz_pid', 'pid1');
+    configValues.set('avistaz_token', '');
+    assert.equal(avistaz.ready(metadata), true);
+    assert.equal(avistaz.ready({ ...metadata, imdbId: '' }), false);
+
+    // Login when token is missing, then match space-separated extensionless file_name and pick highest seeders.
+    requestedOptions.length = 0;
+    requestResponses = [
+      { status: 201, responseText: JSON.stringify({ token: 'fresh-az-token' }) },
+      {
+        status: 200,
+        responseText: JSON.stringify({
+          data: [
+            {
+              file_name: 'Oldboy 2003 1080p BluRay H 264-OTHER',
+              seed: 99,
+              download: 'https://avistaz.to/rss/download/pid1/1.torrent',
+              url: 'https://avistaz.to/torrent/1'
+            },
+            {
+              file_name: 'Oldboy 2003 1080p BluRay H 264-GRP.mp4',
+              seed: 50,
+              download: 'https://avistaz.to/rss/download/pid1/2.torrent',
+              url: 'https://avistaz.to/torrent/2'
+            },
+            {
+              file_name: 'Oldboy 2003 1080p BluRay H 264-GRP',
+              seed: 4,
+              download: 'https://avistaz.to/rss/download/pid1/3.torrent',
+              url: 'https://avistaz.to/torrent/3'
+            },
+            {
+              file_name: 'Oldboy 2003 1080p BluRay H.264-GRP',
+              seed: 12,
+              download: 'https://avistaz.to/rss/download/pid1/4.torrent',
+              url: 'https://avistaz.to/torrent/4'
+            }
+          ]
+        })
+      }
+    ];
+    const azMatch = await avistaz.search(metadata);
+    assert.equal(configValues.get('avistaz_token'), 'fresh-az-token');
+    assert.equal(requestedOptions[0].url, 'https://avistaz.to/api/v1/jackett/auth');
+    assert.equal(requestedOptions[0].method, 'POST');
+    assert.equal(
+      requestedOptions[1].url,
+      'https://avistaz.to/api/v1/jackett/torrents?imdb=tt0364569'
+    );
+    assert.equal(requestedOptions[1].headers.Authorization, 'Bearer fresh-az-token');
+    assert.deepEqual(
+      { ...azMatch },
+      {
+        site: 'AvistaZ',
+        seeders: 12,
+        downloadUrl: 'https://avistaz.to/rss/download/pid1/4.torrent',
+        detailsUrl: 'https://avistaz.to/torrent/4',
+        title: 'Oldboy.2003.1080p.BluRay.H.264-GRP'
+      }
+    );
+
+    // Rejects folder torrents when no file paths are provided.
+    assert.equal(
+      api.avistazMatchToResult(
+        'AvistaZ',
+        {
+          file_name: 'Oldboy 2003 1080p BluRay H 264-GRP',
+          seed: 5,
+          download: 'https://avistaz.to/rss/download/pid1/5.torrent'
+        },
+        { ...metadata, rootFolder: 'Oldboy.2003.1080p.BluRay.H.264-GRP' }
+      ),
+      null
+    );
+
+    // Matches ANT filenames containing mixed spaces and periods against space-separated AvistaZ names.
+    assert.ok(
+      api.avistazMatchToResult(
+        'CinemaZ',
+        {
+          file_name: 'Horror High DVDRip x264-CG',
+          seed: 3,
+          download: 'https://cinemaz.to/rss/download/pid1/6.torrent'
+        },
+        {
+          filename: 'Horror High.DVDRip.x264-CG.mkv',
+          files: [
+            {
+              name: 'Horror High.DVDRip.x264-CG.mkv',
+              path: 'Horror High.DVDRip.x264-CG.mkv',
+              size: 100
+            }
+          ],
+          imdbId: 'tt0000001',
+          rootFolder: ''
+        }
+      )
+    );
+
+    // CinemaZ treats JSON HTTP 404 as no matches rather than an error, and rejects HTML 404.
+    configValues.set('cinemaz', true);
+    configValues.set('cinemaz_token', 'cz-token');
+    requestResponses = [{ status: 404, responseText: '{"message":"No torrents found"}' }];
+    assert.equal(await cinemaz.search(metadata), null);
+    requestResponses = [{ status: 404, responseText: '<html>Not Found</html>' }];
+    await assert.rejects(cinemaz.search(metadata), /HTTP 404/);
+
+    // PHD re-authenticates once on HTTP 412 and retries search.
+    configValues.set('phd', true);
+    configValues.set('phd_user', 'phduser');
+    configValues.set('phd_pass', 'phdpass');
+    configValues.set('phd_pid', 'phdpid');
+    configValues.set('phd_token', 'stale-phd-token');
+    requestedOptions.length = 0;
+    requestResponses = [
+      { status: 412, responseText: '{"message":"Token expired"}' },
+      { status: 200, responseText: JSON.stringify({ token: 'new-phd-token' }) },
+      {
+        status: 200,
+        responseText: JSON.stringify({
+          data: [
+            {
+              file_name: 'Oldboy 2003 1080p BluRay H 264-GRP',
+              seed: 7,
+              download: 'https://privatehd.to/rss/download/phdpid/9.torrent',
+              url: 'https://privatehd.to/torrent/9'
+            }
+          ]
+        })
+      }
+    ];
+    const phdMatch = await phd.search(metadata);
+    assert.equal(configValues.get('phd_token'), 'new-phd-token');
+    assert.equal(requestedOptions[1].url, 'https://privatehd.to/api/v1/jackett/auth');
+    assert.equal(requestedOptions[2].headers.Authorization, 'Bearer new-phd-token');
+    assert.equal(phdMatch.site, 'PHD');
+    assert.equal(phdMatch.seeders, 7);
+
+    // Redacts PID in debug URLs and sensitive objects without touching groupId.
+    assert.equal(
+      api.redactDebugUrl('https://avistaz.to/rss/download/secretpid/4.torrent'),
+      'https://avistaz.to/rss/download/[redacted]/4.torrent'
+    );
+    assert.deepEqual(
+      { ...api.sanitizeDebugValue({ avistaz_pid: 'secretpid', groupId: '12345' }) },
+      {
+        avistaz_pid: '[redacted]',
+        groupId: '12345'
+      }
+    );
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) configValues.delete(key);
+      else configValues.set(key, value);
+    }
+  }
+});
+
+test('unignoreVisibleIgnoredRows only clears visible ignored rows, removes ignored status text, and updates the filter button', async () => {
+  const previousRows = filterRows;
+  const previousConfirm = context.confirm;
+  const previousButton = documentNodes.get('#ant-adoption-unignore-visible');
+  const unignoreButton = context.document.createElement('button');
+  documentNodes.set('#ant-adoption-unignore-visible', unignoreButton);
+
+  const makeRow = (id, action, bountyPerGib, statusText = '') => {
+    const select = { value: action };
+    let stateRemoved = false;
+    const stateMarker = statusText
+      ? {
+          textContent: statusText,
+          dataset: { state: 'skipped' },
+          remove() {
+            stateRemoved = true;
+          }
+        }
+      : null;
+    return {
+      hidden: false,
+      style: {},
+      classList: {
+        contains: (name) => name === 'zeroseed',
+        add() {},
+        remove() {},
+        toggle() {}
+      },
+      dataset: {
+        antAdoptionTorrentId: id,
+        antAdoptionAction: action,
+        antAdoptionBountyGib: String(bountyPerGib),
+        antAdoptionBounty: '500000',
+        antAdoptionSizeGib: '2',
+        antAdoptionMetadata: 'BluRay / MKV / H264 / 1080p',
+        antAdoptionSeeding: '0'
+      },
+      querySelector(selector) {
+        if (selector === '.ant-adoption-action select') return select;
+        if (selector === '.ant-cross-seed-state') return stateRemoved ? null : stateMarker;
+        return null;
+      },
+      _select: select,
+      isStateRemoved: () => stateRemoved
+    };
+  };
+
+  const visibleIgnored = makeRow('99701', 'ignored', 300000, 'ignored: no tracker matches');
+  const hiddenIgnored = makeRow('99702', 'ignored', 50000, 'ignored: no tracker matches');
+  const visibleGrabbed = makeRow('99703', 'grabbed', 300000);
+  filterRows = [visibleIgnored, hiddenIgnored, visibleGrabbed];
+  api.setTorrentAction('99701', 'ignored');
+  api.setTorrentAction('99702', 'ignored');
+  api.setTorrentAction('99703', 'grabbed');
+  api.cacheRowProcessingData(
+    '99701',
+    'Unignored.2025.1080p.mkv',
+    [{ site: 'PTP' }],
+    [],
+    [],
+    'ignored: no tracker matches',
+    'skipped',
+    true,
+    { filename: 'Unignored.2025.1080p.mkv', files: [], imdbId: 'tt0099701', rootFolder: '' }
+  );
+  api.setFilterState({
+    ...api.getDefaultAdoptionFilterState(),
+    minimumBountyPerGib: 200000,
+    minimumBounty: 0,
+    maximumSizeGib: 0,
+    useEstimatedOrbsPerGib: false,
+    hideBelowBountyThreshold: true,
+    hideBelowMinimumBounty: false,
+    hideAboveMaximumSize: false,
+    hideExcludedFormats: false,
+    hideIgnoredRows: false,
+    hideGrabbedRows: false,
+    hideNotEnoughOrbsRows: false,
+    hideAlreadyAdoptedRows: false,
+    showOnlyGrabbedRows: false,
+    skipTrumpable: false,
+    seedingFilter: 'All rows'
+  });
+
+  try {
+    api.applyAdoptionFilters(false);
+    assert.equal(visibleIgnored.hidden, false);
+    assert.equal(hiddenIgnored.hidden, true);
+    assert.equal(unignoreButton.textContent, 'Unignore showing ignored (1)');
+    assert.equal(unignoreButton.disabled, false);
+
+    // Declining confirmation leaves all rows unchanged.
+    context.confirm = () => false;
+    assert.equal(await api.unignoreVisibleIgnoredRows(), 0);
+    assert.equal(api.getTorrentAction('99701'), 'ignored');
+    assert.equal(visibleIgnored.isStateRemoved(), false);
+
+    // Confirming clears only the visible ignored row and removes its stale ignored status.
+    context.confirm = () => true;
+    assert.equal(await api.unignoreVisibleIgnoredRows(), 1);
+    assert.equal(api.getTorrentAction('99701'), '');
+    assert.equal(visibleIgnored.dataset.antAdoptionAction, '');
+    assert.equal(visibleIgnored._select.value, '');
+    assert.equal(visibleIgnored.isStateRemoved(), true);
+    assert.equal(api.getTorrentAction('99702'), 'ignored');
+    assert.equal(hiddenIgnored.isStateRemoved(), false);
+    assert.equal(api.getTorrentAction('99703'), 'grabbed');
+    assert.equal(unignoreButton.textContent, 'Unignore showing ignored (0)');
+    assert.equal(unignoreButton.disabled, true);
+
+    // Reloading cached status for an unignored row does not re-display stale "ignored:" text.
+    const reloadRow = createBatchRow('99701');
+    api.restoreCachedRowStatuses([reloadRow]);
+    assert.equal(reloadRow.querySelector('.ant-cross-seed-state')?.textContent, 'no matches');
+  } finally {
+    filterRows = previousRows;
+    context.confirm = previousConfirm;
+    if (previousButton === undefined) documentNodes.delete('#ant-adoption-unignore-visible');
+    else documentNodes.set('#ant-adoption-unignore-visible', previousButton);
+    api.setTorrentAction('99701', '');
+    api.setTorrentAction('99702', '');
+    api.setTorrentAction('99703', '');
+    api.cacheDelete('row-processing-v1:99701');
+  }
+});
+
+test('all console logging is gated behind the debug_logging setting', async () => {
+  const previousDebug = configValues.get('debug_logging');
+  const previousHref = context.location.href;
+  const previousConsole = {
+    log: context.console.log,
+    info: context.console.info,
+    warn: context.console.warn,
+    error: context.console.error
+  };
+  const calls = [];
+  for (const method of ['log', 'info', 'warn', 'error']) {
+    context.console[method] = (...args) => calls.push({ method, args });
+  }
+  context.location.href =
+    'https://anthelion.me/torrents.php?type=adoption&page=1&ant_adoption_filtered=1';
+  try {
+    configValues.set('debug_logging', false);
+    api.applyAdoptionFilters(false);
+    await api.searchScopedTrackers(
+      { filename: 'SilentError.mkv', imdbId: 'tt0000001' },
+      '99801',
+      [
+        {
+          site: 'PTP',
+          ready: () => true,
+          search: async () => {
+            throw new Error('silent fail');
+          }
+        }
+      ],
+      true
+    );
+    assert.equal(calls.length, 0);
+
+    configValues.set('debug_logging', true);
+    api.applyAdoptionFilters(false);
+    await api.searchScopedTrackers(
+      { filename: 'LoudError.mkv', imdbId: 'tt0000002' },
+      '99802',
+      [
+        {
+          site: 'PTP',
+          ready: () => true,
+          search: async () => {
+            throw new Error('loud fail');
+          }
+        }
+      ],
+      true
+    );
+    assert.ok(calls.some((entry) => entry.method === 'info'));
+    assert.ok(calls.some((entry) => entry.method === 'log'));
+    assert.ok(calls.some((entry) => entry.method === 'warn'));
+  } finally {
+    Object.assign(context.console, previousConsole);
+    context.location.href = previousHref;
+    if (previousDebug === undefined) configValues.delete('debug_logging');
+    else configValues.set('debug_logging', previousDebug);
+  }
+});
+
+test('torrent page trumpable reason marks the row trumpable and ignored, skips lookups, and hides when skipTrumpable is enabled', async () => {
+  const previousRows = filterRows;
+  const previousSkip = configValues.get('skip_trumpable');
+  const row = createBatchRow('99850', '77850');
+  row.dataset.antAdoptionTrumpable = 'false';
+  filterRows = [row];
+  const baseFilterState = {
+    ...api.getDefaultAdoptionFilterState(),
+    hideBelowBountyThreshold: false,
+    excludedFormats: [],
+    exclusionGroups: [],
+    selectedReleaseGroups: [],
+    maximumSizeGiB: 0,
+    hideIgnoredRows: false,
+    hideGrabbedRows: false,
+    hideBrokenRows: false,
+    hideNotEnoughOrbsRows: false,
+    hideAlreadyAdoptedRows: false,
+    skipTrumpable: true,
+    skipSeededTorrents: false,
+    seedingFilter: 'All rows'
+  };
+  api.setFilterState(baseFilterState);
+  let trackerSearched = false;
+  const tracker = {
+    site: 'PTP',
+    ready: () => true,
+    search: async () => {
+      trackerSearched = true;
+      return null;
+    }
+  };
+  queueAntTorrentPage('99850', {
+    trumpableReason: 'Hardcoded English subtitles',
+    files: ['Example.mkv']
+  });
+
+  try {
+    api.applyAdoptionFilters(false);
+    assert.equal(row.hidden, false);
+
+    const outcome = await api.processRow(
+      row,
+      1,
+      1,
+      [tracker],
+      { torrentId: '99850', groupId: '77850', trackers: [tracker] },
+      false
+    );
+    assert.equal(outcome?.delayMs, 5000);
+    assert.equal(outcome?.skipReason, 'ignored: trumpable - Hardcoded English subtitles');
+    assert.equal(trackerSearched, false);
+    assert.equal(row.dataset.antAdoptionTrumpable, 'true');
+    assert.equal(row.dataset.antAdoptionAction, 'ignored');
+    assert.equal(api.getTorrentAction('99850'), 'ignored');
+    assert.equal(row.hidden, true);
+    assert.equal(
+      row.querySelector('.ant-cross-seed-state')?.textContent,
+      'ignored: trumpable - Hardcoded English subtitles'
+    );
+
+    // Unchecking Hide trumpable rows reveals the row while keeping its persisted Ignored action.
+    api.setFilterState({
+      ...baseFilterState,
+      skipTrumpable: false
+    });
+    api.applyAdoptionFilters(false);
+    assert.equal(row.hidden, false);
+    assert.equal(api.getTorrentAction('99850'), 'ignored');
+  } finally {
+    api.setTorrentAction('99850', '');
+    filterRows = previousRows;
+    api.setFilterState(null);
+    if (previousSkip === undefined) configValues.delete('skip_trumpable');
+    else configValues.set('skip_trumpable', previousSkip);
+  }
+});
+
+test('batch progress text shows the skip reason and wait duration for skipped ANT rows', async () => {
+  const oldConfig = new Map(configValues);
+  const previousRows = filterRows;
+  const previousProgress = documentNodes.get('#ant-cross-seed-progress');
+  const progressLabel = { textContent: '' };
+  const progressBar = { max: 1, value: 0 };
+  const progressMessages = [];
+  Object.defineProperty(progressLabel, 'textContent', {
+    get() {
+      return progressMessages.at(-1) || '';
+    },
+    set(value) {
+      progressMessages.push(String(value));
+    }
+  });
+  documentNodes.set('#ant-cross-seed-progress', {
+    dataset: {},
+    hidden: true,
+    querySelector(selector) {
+      if (selector === 'progress') return progressBar;
+      if (selector === '.ant-cross-seed-progress-text') return progressLabel;
+      return null;
+    }
+  });
+
+  const first = createBatchRow('99861', '77861');
+  const second = createBatchRow('99862', '77862');
+  first.dataset.antAdoptionTrumpable = 'false';
+  second.dataset.antAdoptionTrumpable = 'false';
+  filterRows = [first, second];
+  configValues.set('tracker_scope', 'No lookup trackers');
+  configValues.set('qui_base_url', 'http://localhost:7476');
+  configValues.set('qui_token', 'token');
+  configValues.set('row_limit', 2);
+  configValues.set('use_cache', false);
+  api.setFilterState({
+    ...api.getDefaultAdoptionFilterState(),
+    hideBelowBountyThreshold: false,
+    excludedFormats: [],
+    exclusionGroups: [],
+    selectedReleaseGroups: [],
+    maximumSizeGiB: 0,
+    hideIgnoredRows: false,
+    hideGrabbedRows: false,
+    hideBrokenRows: false,
+    hideNotEnoughOrbsRows: false,
+    hideAlreadyAdoptedRows: false,
+    skipTrumpable: true,
+    skipSeededTorrents: false,
+    seedingFilter: 'All rows'
+  });
+
+  requestResponses = [];
+  queueAntTorrentPage('99862', { adoptable: false });
+  queueAntTorrentPage('99861', { trumpableReason: 'Hardcoded English subtitles' });
+
+  try {
+    await withInstantTimers(() => api.run());
+    assert.ok(
+      progressMessages.some(
+        (msg) =>
+          msg.includes('ignored: trumpable - Hardcoded English subtitles') &&
+          msg.includes('waiting 5s before the next row')
+      )
+    );
+    assert.ok(progressMessages.at(-1).includes('2 skipped'));
+  } finally {
+    api.setTorrentAction('99861', '');
+    api.setTorrentAction('99862', '');
+    filterRows = previousRows;
+    api.setFilterState(null);
+    configValues.clear();
+    for (const [key, value] of oldConfig) configValues.set(key, value);
+    if (previousProgress === undefined) documentNodes.delete('#ant-cross-seed-progress');
+    else documentNodes.set('#ant-cross-seed-progress', previousProgress);
+  }
+});
+
+test('resurrection pages scan HTML following URL sorting, hide native search, parse Freeleech/Reward rows, and store separately from adoption scans', async () => {
+  const oldConfig = new Map(configValues);
+  const previousHref = context.location.href;
+  const previousSearchForm = documentNodes.get('form.search_form[name="dead"]');
+  const requestStart = pageRequests.length;
+  context.location.href = 'https://anthelion.me/torrents.php?type=dead&order=Size&way=ASC';
+  configValues.set('scan_page_count', 3);
+  configValues.set('scan_delay_seconds', 2);
+  api.resetFilteredScanCache();
+
+  const searchBox = { hidden: false };
+  const searchForm = {
+    closest(selector) {
+      return selector === '.box' ? searchBox : null;
+    }
+  };
+  documentNodes.set('form.search_form[name="dead"]', searchForm);
+
+  const makeDeadRow = (torrentId, groupId, title, sizeText, ageText, rewardText, trumpable) => {
+    const downloadLink = {
+      getAttribute(name) {
+        return name === 'href'
+          ? `torrents.php?action=download&id=${torrentId}&torrent_pass=0`
+          : null;
+      }
+    };
+    const titleLink = {
+      nodeType: 1,
+      textContent: title,
+      matches(selector) {
+        return selector.includes('a[data-title]');
+      },
+      getAttribute(name) {
+        return name === 'href' ? `torrents.php?id=${groupId}&torrentid=${torrentId}` : null;
+      }
+    };
+    const trumpNode = {
+      nodeType: 1,
+      textContent: 'Trumpable',
+      matches(selector) {
+        return selector.includes('.torrent_label') || selector.includes('.tl_trumpable');
+      }
+    };
+    const freeNode = {
+      nodeType: 1,
+      textContent: 'Freeleech! (5d,17h)',
+      matches(selector) {
+        return selector.includes('.torrent_label');
+      }
+    };
+    const doubleSeedNode = {
+      nodeType: 1,
+      textContent: 'Double Seed! (5d,17h)',
+      matches(selector) {
+        return selector.includes('.torrent_label');
+      }
+    };
+    const nodes = [
+      titleLink,
+      {
+        nodeType: 3,
+        nodeValue: ' [2013] - 720p / WEB / H264 / AAC / MP4 / NOGROUP / ',
+        textContent: ' [2013] - 720p / WEB / H264 / AAC / MP4 / NOGROUP / '
+      },
+      ...(trumpable ? [trumpNode, { nodeType: 3, nodeValue: ' / ', textContent: ' / ' }] : []),
+      freeNode,
+      { nodeType: 3, nodeValue: ' / ', textContent: ' / ' },
+      doubleSeedNode
+    ];
+    for (let i = 0; i < nodes.length; i += 1) {
+      nodes[i].nextSibling = nodes[i + 1] || null;
+    }
+    const row = {
+      outerHTML: `<tr class="torrent torrent_row zeroseed"><td><a href="torrents.php?action=download&amp;id=${torrentId}&amp;torrent_pass=0">DL</a><a href="torrents.php?id=${groupId}&amp;torrentid=${torrentId}">${title}</a></td><td>${sizeText}</td><td>${ageText}</td><td>${rewardText}</td></tr>`,
+      classList: {
+        contains(name) {
+          return ['torrent', 'torrent_row', 'zeroseed'].includes(name);
+        }
+      },
+      childNodes: nodes,
+      children: [
+        { textContent: title },
+        { textContent: sizeText },
+        { textContent: ageText },
+        { textContent: rewardText }
+      ],
+      dataset: {},
+      textContent: `${title} [2013] - 720p / WEB / H264 / AAC / MP4 / NOGROUP ${trumpable ? 'Trumpable' : ''}`,
+      querySelector(selector) {
+        if (selector.includes('action=download')) return downloadLink;
+        if (selector.includes('torrentid=')) return titleLink;
+        if (selector.includes('.tl_trumpable')) return trumpable ? trumpNode : null;
+        return null;
+      }
+    };
+    return row;
+  };
+
+  const makeDeadDoc = (rows, nextPage) => {
+    const headerRow = {
+      children: ['Torrent', 'Size ↑', 'Dead Since', 'Reward', 'Snatches', 'Leechers'].map(
+        (text) => ({
+          textContent: text,
+          classList: { contains: () => false }
+        })
+      )
+    };
+    const table = {
+      querySelector(selector) {
+        if (selector.includes('colhead')) return headerRow;
+        return null;
+      },
+      querySelectorAll(selector) {
+        return selector === 'tr.torrent.torrent_row' ? rows : [];
+      }
+    };
+    const pageLinks = nextPage
+      ? [{ getAttribute: () => `torrents.php?type=dead&order=Size&way=ASC&page=${nextPage}` }]
+      : [{ getAttribute: () => 'torrents.php?type=dead&order=Size&way=ASC&page=1' }];
+    return {
+      querySelector(selector) {
+        if (selector === 'tr.torrent.torrent_row') return rows[0] ? { closest: () => table } : null;
+        if (selector.includes('pager_next')) return null;
+        return null;
+      },
+      querySelectorAll(selector) {
+        if (selector === 'table') return [table];
+        if (selector.includes('.linkbox')) return pageLinks;
+        return [];
+      }
+    };
+  };
+
+  const row1 = makeDeadRow(
+    '107609',
+    '669559',
+    'Claudiu & the Fish',
+    '87.94 MiB',
+    '8 months, 2 weeks ago',
+    '250,000 Orbs',
+    true
+  );
+  const row2 = makeDeadRow(
+    '107610',
+    '669560',
+    'Second Dead Film',
+    '1.00 GiB',
+    '1 year, 1 month ago',
+    '500,000 Orbs',
+    false
+  );
+  const html1 = '<html>dead-page-1</html>';
+  const html2 = '<html>dead-page-2</html>';
+  parsedDocuments.set(html1, makeDeadDoc([row1], 2));
+  parsedDocuments.set(html2, makeDeadDoc([row1, row2], null));
+  requestResponses = [
+    { status: 200, responseText: html1 },
+    { status: 200, responseText: html2 }
+  ];
+
+  const button = { textContent: '' };
+  try {
+    assert.equal(api.hideNativeResurrectionSearch(), true);
+    assert.equal(searchBox.hidden, true);
+    const removedLinkboxes = [];
+    const mockRoot = {
+      querySelectorAll(selector) {
+        if (selector !== '.linkbox') return [];
+        return [
+          {
+            querySelector: (sel) => (sel.includes('page=') ? {} : null),
+            remove: () => removedLinkboxes.push('top-pager')
+          },
+          {
+            querySelector: () => null,
+            remove: () => removedLinkboxes.push('nav-links')
+          },
+          {
+            querySelector: (sel) => (sel.includes('page=') ? {} : null),
+            remove: () => removedLinkboxes.push('bottom-pager')
+          }
+        ];
+      }
+    };
+    assert.equal(api.removeResurrectionScanPagination(mockRoot), 2);
+    assert.deepEqual(removedLinkboxes, ['top-pager', 'bottom-pager']);
+    assert.equal(api.getAdoptionReleaseGroup(row1), 'NOGROUP');
+
+    await withInstantTimers(() => api.scanResurrectionPages(button));
+    const scannedUrls = pageRequests.slice(requestStart).map((req) => req.url);
+    assert.deepEqual(scannedUrls, [
+      'https://anthelion.me/torrents.php?type=dead&order=Size&way=ASC&page=1',
+      'https://anthelion.me/torrents.php?type=dead&order=Size&way=ASC&page=2'
+    ]);
+    const saved = api.loadFilteredScan();
+    assert.equal(saved.rows.length, 2);
+    assert.equal(saved.rowData[0].torrentId, '107609');
+    assert.equal(saved.rowData[0].bounty, 250000);
+    assert.equal(saved.rowData[0].releaseGroup, 'NOGROUP');
+    assert.equal(saved.rowData[0].trumpable, true);
+    assert.equal(saved.rowData[1].torrentId, '107610');
+    assert.equal(saved.rowData[1].bounty, 500000);
+
+    // Adoption saved scan storage remains isolated from resurrection scan storage.
+    context.location.href = 'https://anthelion.me/torrents.php?type=adoption';
+    assert.notEqual(api.loadFilteredScan()?.scanMode, 'resurrection-pages');
+  } finally {
+    parsedDocuments.delete(html1);
+    parsedDocuments.delete(html2);
+    storage.delete('ant-adoption-filename-cross-seed:resurrection-filtered-scan-v2');
+    api.resetFilteredScanCache();
+    context.location.href = previousHref;
+    configValues.clear();
+    for (const [key, value] of oldConfig) configValues.set(key, value);
+    if (previousSearchForm === undefined) documentNodes.delete('form.search_form[name="dead"]');
+    else documentNodes.set('form.search_form[name="dead"]', previousSearchForm);
+  }
+});
+
+test('resurrection filtering supports reward tiers and persists separately from adoption settings', () => {
+  const oldConfig = new Map(configValues);
+  const previousHref = context.location.href;
+  try {
+    context.location.href = 'https://anthelion.me/torrents.php?type=adoption';
+    configValues.set('minimum_bounty_per_gib', 333000);
+    configValues.set('maximum_size_gib', 20);
+    const adoptionBefore = api.getDefaultAdoptionFilterState();
+    assert.equal(adoptionBefore.minimumBountyPerGib, 333000);
+    assert.equal(adoptionBefore.maximumSizeGib, 20);
+
+    context.location.href = 'https://anthelion.me/torrents.php?type=dead&ant_adoption_filtered=1';
+    const resurrectionState = {
+      ...api.getDefaultAdoptionFilterState(),
+      rewardAmount: 125000,
+      rewardMode: 'at-least',
+      maximumSizeGib: 5,
+      hideAboveMaximumSize: true
+    };
+    api.setFilterState(resurrectionState);
+    api.saveAdoptionFilterSettings();
+
+    // Reloading resurrection filter state recovers saved values, while adoption settings stay untouched.
+    const reloaded = api.getDefaultAdoptionFilterState();
+    assert.equal(reloaded.rewardAmount, 125000);
+    assert.equal(reloaded.rewardMode, 'at-least');
+    assert.equal(reloaded.maximumSizeGib, 5);
+    assert.equal(configValues.get('minimum_bounty_per_gib'), 333000);
+    assert.equal(configValues.get('maximum_size_gib'), 20);
+
+    const row62k = {
+      bounty: 62500,
+      bountyPerGib: 62500,
+      sizeGiB: 1,
+      metadata: '',
+      seeding: false,
+      trumpable: false
+    };
+    const row125k = {
+      bounty: 125000,
+      bountyPerGib: 125000,
+      sizeGiB: 1,
+      metadata: '',
+      seeding: false,
+      trumpable: false
+    };
+    const row250k = {
+      bounty: 250000,
+      bountyPerGib: 250000,
+      sizeGiB: 1,
+      metadata: '',
+      seeding: false,
+      trumpable: false
+    };
+
+    // at-least (>= 125,000)
+    assert.equal(api.getAdoptionFilterResult(row62k, '', [], reloaded).hidden, true);
+    assert.equal(api.getAdoptionFilterResult(row125k, '', [], reloaded).hidden, false);
+    assert.equal(api.getAdoptionFilterResult(row250k, '', [], reloaded).hidden, false);
+
+    // greater (> 125,000)
+    const greaterState = { ...reloaded, rewardMode: 'greater' };
+    assert.equal(api.getAdoptionFilterResult(row125k, '', [], greaterState).hidden, true);
+    assert.equal(api.getAdoptionFilterResult(row250k, '', [], greaterState).hidden, false);
+
+    // exact (= 125,000)
+    const exactState = { ...reloaded, rewardMode: 'exact' };
+    assert.equal(api.getAdoptionFilterResult(row125k, '', [], exactState).hidden, false);
+    assert.equal(api.getAdoptionFilterResult(row250k, '', [], exactState).hidden, true);
+  } finally {
+    storage.delete('ant-adoption-filename-cross-seed:resurrection-filters-v1');
+    api.setFilterState(null);
+    context.location.href = previousHref;
+    configValues.clear();
+    for (const [key, value] of oldConfig) configValues.set(key, value);
+  }
+});
+
+test('resurrection row processing allows rows without an adopt button and skips opening adoption-ready pages in automatic mode', async () => {
+  const oldConfig = new Map(configValues);
+  const previousHref = context.location.href;
+  const previousTabs = openedTabs.length;
+  context.location.href = 'https://anthelion.me/torrents.php?type=dead&ant_adoption_filtered=1';
+  configValues.set('qui_auto_trigger_adoption', true);
+  configValues.set('qui_base_url', '');
+  configValues.set('qui_token', '');
+  configValues.set('use_cache', false);
+  api.setFilterState({
+    ...api.getDefaultAdoptionFilterState(),
+    skipTrumpable: true,
+    skipSeededTorrents: true
+  });
+
+  const row = createBatchRow('108801', '688801');
+  row.dataset.antAdoptionTrumpable = 'false';
+  requestResponses = [];
+  queueAntTorrentPage('108801', {
+    adoptable: false,
+    seeders: '0',
+    files: ['Dead.Movie.2013.720p.WEB.mp4'],
+    imdbId: 'tt1234567'
+  });
+
+  try {
+    const outcome = await api.processRow(row, 1, 1, [], {
+      torrentId: '108801',
+      groupId: '688801',
+      trackers: []
+    });
+    assert.equal(outcome, undefined);
+    assert.equal(api.getTorrentAction('108801'), '');
+    assert.equal(row.dataset.antCrossSeedFilename, 'Dead.Movie.2013.720p.WEB.mp4');
+
+    const job = {
+      autoAdded: true,
+      isResurrection: true,
+      adoptable: false,
+      torrentId: '108801',
+      groupId: '688801',
+      filename: 'Dead.Movie.2013.720p.WEB.mp4',
+      site: 'PTP'
+    };
+    assert.equal(row.dataset.antResurrectionAdoptable, 'false');
+    assert.equal(api.scheduleAdoptionReadyPage('resurrection-job', job), false);
+    assert.equal(openedTabs.length, previousTabs);
+
+    // Adoptable dead torrent: only opens adoption-ready page when adoptAdoptableTorrents is enabled.
+    const adoptableRow = createBatchRow('108802', '688802');
+    adoptableRow.dataset.antAdoptionTrumpable = 'false';
+    requestResponses = [];
+    queueAntTorrentPage('108802', {
+      adoptable: true,
+      seeders: '0',
+      files: ['Adoptable.Dead.2014.1080p.WEB.mkv'],
+      imdbId: 'tt7654321'
+    });
+    const adoptableOutcome = await api.processRow(adoptableRow, 1, 1, [], {
+      torrentId: '108802',
+      groupId: '688802',
+      trackers: []
+    });
+    assert.equal(adoptableOutcome, undefined);
+    assert.equal(adoptableRow.dataset.antResurrectionAdoptable, 'true');
+
+    const adoptableJob = {
+      autoAdded: true,
+      isResurrection: true,
+      adoptable: true,
+      torrentId: '108802',
+      groupId: '688802',
+      filename: 'Adoptable.Dead.2014.1080p.WEB.mkv',
+      site: 'PTP'
+    };
+    // Option disabled by default -> skips opening adoption-ready page.
+    assert.equal(api.scheduleAdoptionReadyPage('resurrection-adoptable-off', adoptableJob), false);
+    assert.equal(openedTabs.length, previousTabs);
+
+    // Option enabled -> persists in resurrection settings and opens standard adoption-ready page.
+    api.setFilterState({
+      ...api.getDefaultAdoptionFilterState(),
+      adoptAdoptableTorrents: true
+    });
+    api.saveAdoptionFilterSettings();
+    assert.equal(api.getDefaultAdoptionFilterState().adoptAdoptableTorrents, true);
+    assert.equal(api.scheduleAdoptionReadyPage('resurrection-adoptable-on', adoptableJob), true);
+    await settleAdoptionReadyOpen();
+    assert.equal(openedTabs.length, previousTabs + 1);
+    assert.match(openedTabs.at(-1).url, /ant_adoption_ready=1/);
+    assert.doesNotMatch(openedTabs.at(-1).url, /ant_adoption_mode=resurrection/);
+    await api.releaseAdoptionReadyFlow(adoptableJob.adoptionReadyToken);
+  } finally {
+    storage.delete('ant-adoption-filename-cross-seed:resurrection-filters-v1');
+    api.setTorrentAction('108801', '');
+    api.setTorrentAction('108802', '');
+    api.clearquiAddJobs();
+    api.setFilterState(null);
+    context.location.href = previousHref;
+    configValues.clear();
+    for (const [key, value] of oldConfig) configValues.set(key, value);
+  }
+});
+
+test('row processing waits for an active cross-tab run to finish before starting and supports cancelling while waiting', async () => {
+  const previousHref = context.location.href;
+  const previousRunButton = documentNodes.get('#ant-cross-seed-run');
+  const previousCancelButton = documentNodes.get('#ant-cross-seed-cancel');
+  const previousProgress = documentNodes.get('#ant-cross-seed-progress');
+  const runButton = { disabled: false, textContent: '' };
+  const cancelButton = { disabled: true, textContent: '' };
+  const progressBar = { max: 1, value: 0 };
+  const progressMessages = [];
+  const progressLabel = {
+    get textContent() {
+      return progressMessages.at(-1) || '';
+    },
+    set textContent(value) {
+      progressMessages.push(String(value));
+    }
+  };
+  documentNodes.set('#ant-cross-seed-run', runButton);
+  documentNodes.set('#ant-cross-seed-cancel', cancelButton);
+  documentNodes.set('#ant-cross-seed-progress', {
+    dataset: {},
+    querySelector(selector) {
+      return selector === 'progress' ? progressBar : progressLabel;
+    }
+  });
+
+  let processedCount = 0;
+  context.__collectBatchRowsTestOverride = () => ({
+    batch: [{ row: { querySelector: () => null } }],
+    stats: { eligibleTotal: 1 }
+  });
+  context.__processRowTestOverride = async () => {
+    processedCount += 1;
+  };
+
+  try {
+    // 1. Adoption holds the lock -> resurrection waits until adoption releases it.
+    context.location.href = 'https://anthelion.me/torrents.php?type=dead&ant_adoption_filtered=1';
+    assert.equal(api.tryClaimRowProcessingLock('adoption-tab-token', 'adoption').acquired, true);
+
+    const timerStart = scheduledTimeouts.length;
+    const resurrectionRun = api.run();
+    await Promise.resolve();
+    assert.equal(processedCount, 0);
+    assert.equal(cancelButton.disabled, false);
+    assert.ok(
+      progressMessages.some((msg) => msg.includes('Waiting for adoption processing to finish...'))
+    );
+
+    assert.equal(api.releaseRowProcessingLock('adoption-tab-token'), true);
+    await scheduledTimeouts[timerStart].callback();
+    await resurrectionRun;
+    assert.equal(processedCount, 1);
+    assert.equal(api.readRowProcessingLockRecord(), null);
+
+    // 2. Resurrection holds the lock -> adoption waits and can cancel immediately.
+    context.location.href =
+      'https://anthelion.me/torrents.php?type=adoption&ant_adoption_filtered=1';
+    progressMessages.length = 0;
+    assert.equal(
+      api.tryClaimRowProcessingLock('resurrection-tab-token', 'resurrection').acquired,
+      true
+    );
+    const adoptionRun = api.run();
+    await Promise.resolve();
+    assert.equal(processedCount, 1);
+    assert.ok(
+      progressMessages.some((msg) =>
+        msg.includes('Waiting for resurrection processing to finish...')
+      )
+    );
+    assert.equal(api.requestRowProcessingCancellation(), true);
+    await adoptionRun;
+    assert.equal(processedCount, 1);
+    assert.equal(api.readRowProcessingLockRecord()?.token, 'resurrection-tab-token');
+  } finally {
+    api.releaseRowProcessingLock('adoption-tab-token');
+    api.releaseRowProcessingLock('resurrection-tab-token');
+    context.__collectBatchRowsTestOverride = null;
+    context.__processRowTestOverride = null;
+    context.location.href = previousHref;
+    if (previousRunButton === undefined) documentNodes.delete('#ant-cross-seed-run');
+    else documentNodes.set('#ant-cross-seed-run', previousRunButton);
+    if (previousCancelButton === undefined) documentNodes.delete('#ant-cross-seed-cancel');
+    else documentNodes.set('#ant-cross-seed-cancel', previousCancelButton);
+    if (previousProgress === undefined) documentNodes.delete('#ant-cross-seed-progress');
+    else documentNodes.set('#ant-cross-seed-progress', previousProgress);
   }
 });
