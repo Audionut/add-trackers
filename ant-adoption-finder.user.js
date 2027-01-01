@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ANT - Adoption cross-seed finder
 // @namespace    https://github.com/Audionut/add-trackers
-// @version      0.3.3
+// @version      0.3.4
 // @description  Scan and filter ANT adoption and resurrection torrents, then find filename and file-list matches on other trackers.
 // @author       Audionut with additions from Surferosa
 // @match        https://anthelion.me/torrents.php?type=adoption*
@@ -2352,6 +2352,115 @@
     persistAdoptionFilterSettings(Object.keys(ADOPTION_FILTER_STATE_FIELDS));
   }
 
+  function parsePositiveByteSize(value) {
+    if (typeof value === 'number') {
+      return Number.isSafeInteger(value) && value > 0 ? value : null;
+    }
+    const text = String(value ?? '')
+      .replaceAll(',', '')
+      .trim();
+    if (!/^\d+$/.test(text)) return null;
+    const parsed = Number(text);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  function parseFormattedSizeWithRounding(text) {
+    if (!text) return null;
+    const match = String(text)
+      .replaceAll('\u00a0', ' ')
+      .trim()
+      .match(/([\d.,]+)\s*([KMGTP]?i?B)/i);
+    if (!match) return null;
+    const rawNumber = match[1].replaceAll(',', '');
+    const value = Number.parseFloat(rawNumber);
+    const unit = match[2].toUpperCase();
+    const unitBytes = {
+      B: 1,
+      KB: 1024,
+      KIB: 1024,
+      MB: 1024 ** 2,
+      MIB: 1024 ** 2,
+      GB: 1024 ** 3,
+      GIB: 1024 ** 3,
+      TB: 1024 ** 4,
+      TIB: 1024 ** 4,
+      PB: 1024 ** 5,
+      PIB: 1024 ** 5
+    }[unit];
+    if (!Number.isFinite(value) || value <= 0 || !unitBytes) return null;
+    const decimals = rawNumber.includes('.') ? rawNumber.split('.')[1].length : 0;
+    return {
+      sizeBytes: Math.round(value * unitBytes),
+      sizeRoundingBytes: Math.ceil(0.5 * 10 ** -decimals * unitBytes)
+    };
+  }
+
+  function attachAntSizeMetadata(antMetadata, row, page, torrentId) {
+    if (!antMetadata) return antMetadata;
+    const exactBytes = parsePositiveByteSize(row?.dataset?.antAdoptionSizeBytes);
+    if (exactBytes) {
+      antMetadata.sizeBytes = exactBytes;
+      antMetadata.sizeRoundingBytes = 0;
+      return antMetadata;
+    }
+    const summaryRow = page?.getElementById?.(`torrent${torrentId}`);
+    const columns = summaryRow?.querySelectorAll?.(':scope > td.number_column');
+    const sizeCell = columns?.length === 4 ? columns[0] : null;
+    const titleBytes = parsePositiveByteSize(
+      String(sizeCell?.getAttribute?.('title') || '').replace(/\s*bytes?$/i, '')
+    );
+    if (titleBytes) {
+      antMetadata.sizeBytes = titleBytes;
+      antMetadata.sizeRoundingBytes = 0;
+      return antMetadata;
+    }
+    const formatted = sizeCell ? parseFormattedSizeWithRounding(sizeCell.textContent) : null;
+    if (formatted) {
+      antMetadata.sizeBytes = formatted.sizeBytes;
+      antMetadata.sizeRoundingBytes = formatted.sizeRoundingBytes;
+      return antMetadata;
+    }
+    const sizeGiB = Number.parseFloat(row?.dataset?.antAdoptionSizeGib);
+    if (Number.isFinite(sizeGiB) && sizeGiB > 0) {
+      antMetadata.sizeBytes = Math.round(sizeGiB * 1024 ** 3);
+      antMetadata.sizeRoundingBytes = Math.ceil(0.005 * 1024 ** 3);
+    }
+    return antMetadata;
+  }
+
+  function trackerSizeMatchesAnt(candidateSizeBytes, antMetadata, candidateName = '', site = '') {
+    const antSizeBytes = Number(antMetadata?.sizeBytes);
+    const candidate = parsePositiveByteSize(candidateSizeBytes);
+    if (!Number.isFinite(antSizeBytes) || antSizeBytes <= 0 || !candidate) return true;
+
+    const roundingBytes = Math.max(0, Number(antMetadata?.sizeRoundingBytes) || 0);
+    const isSingleAntFile =
+      !antMetadata?.rootFolder && videoFilesForMatch(antMetadata?.files || []).length <= 1;
+    const isSingleCandidateVideo =
+      isSingleAntFile && isVideoFile(stripTorrentExtension(candidateName));
+    const lowerTolerance = isSingleAntFile
+      ? roundingBytes
+      : Math.max(roundingBytes, Math.min(2 * 1024 * 1024, antSizeBytes * 0.01));
+    const upperTolerance = isSingleCandidateVideo
+      ? roundingBytes
+      : Math.max(roundingBytes, Math.min(100 * 1024 * 1024, antSizeBytes * 0.02));
+    const minAllowed = antSizeBytes - lowerTolerance;
+    const maxAllowed = antSizeBytes + upperTolerance;
+    const matches = candidate >= minAllowed && candidate <= maxAllowed;
+    if (!matches) {
+      debugLog('tracker match rejected by size mismatch', {
+        site,
+        filename: antMetadata?.filename,
+        candidateName,
+        antSizeBytes,
+        candidateSizeBytes: candidate,
+        minAllowedBytes: Math.round(minAllowed),
+        maxAllowedBytes: Math.round(maxAllowed)
+      });
+    }
+    return matches;
+  }
+
   function parseSizeToGiB(text) {
     if (!text) return null;
     const match = String(text)
@@ -2991,6 +3100,7 @@
           data.originalIndex >= 0 &&
           typeof data.seeding === 'boolean' &&
           isNullableNumber(data.sizeGiB) &&
+          (data.sizeBytes === undefined || isNullableNumber(data.sizeBytes)) &&
           typeof data.torrentId === 'string' &&
           /^\d+$/.test(data.torrentId) &&
           typeof data.trumpable === 'boolean' &&
@@ -4533,6 +4643,7 @@
         metadata,
         releaseGroup,
         seeding,
+        sizeBytes,
         sizeGiB,
         torrentId,
         trumpable,
@@ -4633,6 +4744,7 @@
           originalIndex,
           releaseGroup: entry.releaseGroup,
           seeding: entry.seeding,
+          sizeBytes: entry.sizeBytes ?? null,
           sizeGiB: entry.sizeGiB,
           torrentId: entry.torrentId,
           trumpable: entry.trumpable,
@@ -4751,6 +4863,7 @@
           originalIndex,
           releaseGroup: entry.releaseGroup,
           seeding: entry.seeding,
+          sizeBytes: entry.sizeBytes ?? null,
           sizeGiB: entry.sizeGiB,
           torrentId: entry.torrentId,
           trumpable: entry.trumpable,
@@ -5418,6 +5531,8 @@
             ? getTorrentAction(torrentId)
             : '';
         row.dataset.antAdoptionTorrentId = torrentId;
+        row.dataset.antAdoptionSizeBytes =
+          scanData?.sizeBytes > 0 ? String(scanData.sizeBytes) : '';
         row.dataset.antAdoptionSizeGib = sizeGiB === null ? '' : String(sizeGiB);
         row.dataset.antAdoptionBounty = bounty === null ? '' : String(bounty);
         row.dataset.antAdoptionBountyGib = bountyPerGib === null ? '' : String(bountyPerGib);
@@ -7221,15 +7336,17 @@
       throw new TypeError(`${site} returned an invalid torrent entry.`);
     }
     const seeders = parseRequiredTrackerSeeders(entry.seed ?? entry.seeders, site);
+    const size = parsePositiveByteSize(entry.file_size ?? entry.size);
     const files = getObjectFileList(entry);
     const matched = files.length
       ? candidateMatchesAntFiles(files, antMetadata)
       : avistazFilenameMatchesAnt(entry.file_name, antMetadata);
-    if (!matched) return null;
+    if (!matched || !trackerSizeMatchesAnt(size, antMetadata, entry.file_name, site)) return null;
 
     return {
       site,
       seeders,
+      ...(size ? { size } : {}),
       downloadUrl: entry.download.trim(),
       detailsUrl: isNonemptyString(entry.url) ? entry.url.trim() : '',
       title: normalizeAvistazFilename(entry.file_name) || antMetadata.filename
@@ -7461,12 +7578,19 @@
       throw new TypeError(`${site} returned an invalid torrent entry.`);
     }
     const seeders = parseRequiredTrackerSeeders(attributes.seeders ?? attributes.seed, site);
+    const size = parsePositiveByteSize(attributes.size);
     const files = getObjectFileList(entry);
-    if (!candidateMatchesAntFiles(files, antMetadata, attributes.name)) return null;
+    if (
+      !candidateMatchesAntFiles(files, antMetadata, attributes.name) ||
+      !trackerSizeMatchesAnt(size, antMetadata, attributes.name, site)
+    ) {
+      return null;
+    }
 
     return {
       site,
       seeders,
+      ...(size ? { size } : {}),
       downloadUrl: attributes.download_link || (id ? `${baseUrl}/torrents/download/${id}` : ''),
       detailsUrl: attributes.details_link || (id ? `${baseUrl}/torrents/${id}` : ''),
       title: attributes.name || antMetadata.filename
@@ -7521,11 +7645,14 @@
           throw new TypeError('BHD returned an invalid torrent entry.');
         }
         const seeders = parseRequiredTrackerSeeders(item.seeders ?? item.seed, 'BHD');
+        const size = parsePositiveByteSize(item.size);
         const files = getObjectFileList(item);
         if (antMetadata?.rootFolder && !candidateMatchesAntFiles(files, antMetadata)) return null;
+        if (!trackerSizeMatchesAnt(size, antMetadata, item.name, 'BHD')) return null;
         return {
           site: 'BHD',
           seeders,
+          ...(size ? { size } : {}),
           downloadUrl: item.download_url,
           detailsUrl: item.url || '',
           title: item.name
@@ -7591,11 +7718,16 @@
           throw new TypeError('HDB returned an invalid torrent entry.');
         }
         const seeders = parseRequiredTrackerSeeders(item.seeders, 'HDB');
+        const size = parsePositiveByteSize(item.size);
         const files = getObjectFileList(item);
         if (antMetadata?.rootFolder && !candidateMatchesAntFiles(files, antMetadata)) return null;
+        if (!trackerSizeMatchesAnt(size, antMetadata, item.filename || item.name, 'HDB')) {
+          return null;
+        }
         return {
           site: 'HDB',
           seeders,
+          ...(size ? { size } : {}),
           downloadUrl: `https://hdbits.org/download.php/${encodeURIComponent(item.filename)}?id=${encodeURIComponent(item.id)}&passkey=${encodeURIComponent(passkey)}`,
           detailsUrl: `https://hdbits.org/details.php?id=${encodeURIComponent(item.id)}`,
           title: item.name || stripTorrentExtension(item.filename) || filename
@@ -7693,10 +7825,12 @@
         const torrentId = String(torrent.Id || '').trim();
         const groupId = String(movie.GroupId || '').trim();
         const seeders = parseRequiredTrackerSeeders(torrent.Seeders, 'PTP');
+        const size = parsePositiveByteSize(torrent.Size);
         const detailsUrl = `https://passthepopcorn.me/torrents.php?id=${encodeURIComponent(groupId)}&torrentid=${encodeURIComponent(torrentId)}#torrent${encodeURIComponent(torrentId)}`;
         return {
           site: 'PTP',
           seeders,
+          ...(size ? { size } : {}),
           downloadUrl: `https://passthepopcorn.me/torrents.php?action=download&id=${encodeURIComponent(torrentId)}&authkey=${encodeURIComponent(authKey)}&torrent_pass=${encodeURIComponent(passKey)}`,
           detailsUrl,
           title: torrent.ReleaseName || filename
@@ -7728,7 +7862,10 @@
         file.path = `${root}/${path}`;
       }
     }
-    return candidateMatchesAntFiles(files, antMetadata, torrent?.ReleaseName);
+    return (
+      candidateMatchesAntFiles(files, antMetadata, torrent?.ReleaseName) &&
+      trackerSizeMatchesAnt(torrent?.Size, antMetadata, torrent?.ReleaseName, 'PTP')
+    );
   }
 
   function buildProxySearchCandidateUrls(baseUrl, tokenValue) {
@@ -10040,7 +10177,8 @@
       link.href = match.detailsUrl || match.downloadUrl;
       link.target = '_blank';
       link.rel = 'noreferrer';
-      link.title = `${match.site}: ${match.title || 'match'} (${match.seeders || 0} seeders) - open torrent page`;
+      const sizeLabel = match.size > 0 ? `, ${formatBytesForDisplay(match.size)}` : '';
+      link.title = `${match.site}: ${match.title || 'match'} (${match.seeders || 0} seeders${sizeLabel}) - open torrent page`;
 
       const configuredIconUrl = getTrackerIconUrl(match.site);
       const iconUrl =
@@ -11038,6 +11176,7 @@
       return;
     }
     antMetadata.isM2tsRow = isM2tsRow(row);
+    attachAntSizeMetadata(antMetadata, row, page, torrentId);
     const filename = antMetadata.filename;
     debugLog('row metadata resolved', { index, total, torrentId, groupId, antMetadata });
     row.dataset.antCrossSeedTorrentId = String(torrentId);

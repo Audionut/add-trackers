@@ -156,6 +156,9 @@ const instrumented = source
       filteredScanCachedValue = null;
       filteredScanLegacyCacheChecked = false;
     },
+    attachAntSizeMetadata,
+    parseFormattedSizeWithRounding,
+    trackerSizeMatchesAnt,
     getAdoptionReleaseGroup,
     hideNativeResurrectionSearch,
     removeResurrectionScanPagination,
@@ -10476,5 +10479,144 @@ test('row processing waits for an active cross-tab run to finish before starting
     else documentNodes.set('#ant-cross-seed-cancel', previousCancelButton);
     if (previousProgress === undefined) documentNodes.delete('#ant-cross-seed-progress');
     else documentNodes.set('#ant-cross-seed-progress', previousProgress);
+  }
+});
+
+test('tracker API searches reject filename matches whose torrent size mismatches ANT', async () => {
+  const oldConfig = new Map(configValues);
+  configValues.set('ptp', true);
+  configValues.set('ptp_api_user', 'user');
+  configValues.set('ptp_api_key', 'key');
+  configValues.set('bhd', true);
+  configValues.set('bhd_api', 'bhd-key');
+  configValues.set('bhd_rss', 'bhd-rss');
+  configValues.set('hdb', true);
+  configValues.set('hdb_user', 'hdb-user');
+  configValues.set('hdb_pass', 'hdb-pass');
+
+  const rounded = api.parseFormattedSizeWithRounding('2.31 GiB');
+  const antMeta = {
+    filename: 'Same.Name.2020.1080p.WEB-DL.mkv',
+    files: [{ name: 'Same.Name.2020.1080p.WEB-DL.mkv', path: 'Same.Name.2020.1080p.WEB-DL.mkv' }],
+    imdbId: 'tt1234567',
+    rootFolder: '',
+    sizeBytes: rounded.sizeBytes,
+    sizeRoundingBytes: rounded.sizeRoundingBytes
+  };
+
+  try {
+    // PTP: higher-seeded torrent with wrong size is rejected; matching-sized torrent wins.
+    requestResponses = [
+      {
+        status: 200,
+        responseText: JSON.stringify({
+          AuthKey: 'a',
+          PassKey: 'p',
+          Movies: [
+            {
+              GroupId: '50',
+              Torrents: [
+                {
+                  Id: '1001',
+                  ReleaseName: 'Same.Name.2020.1080p.WEB-DL.mkv',
+                  Seeders: '25',
+                  Size: String(Math.round(1.5 * 1024 ** 3))
+                },
+                {
+                  Id: '1002',
+                  ReleaseName: 'Same.Name.2020.1080p.WEB-DL.mkv',
+                  Seeders: '4',
+                  Size: String(rounded.sizeBytes + 1024)
+                }
+              ]
+            }
+          ]
+        })
+      }
+    ];
+    const ptpMatch = await api.searchPtp(antMeta);
+    assert.equal(ptpMatch?.seeders, 4);
+    assert.equal(ptpMatch?.size, rounded.sizeBytes + 1024);
+
+    // Single-file exact ANT bytes rejects even a +50 MiB single-file candidate, but allows a folder with small extras.
+    const exactMeta = { ...antMeta, sizeBytes: 2_500_000_000, sizeRoundingBytes: 0 };
+    assert.equal(
+      api.trackerSizeMatchesAnt(2_550_000_000, exactMeta, 'Same.Name.2020.1080p.WEB-DL.mkv', 'PTP'),
+      false
+    );
+    assert.equal(
+      api.trackerSizeMatchesAnt(2_505_000_000, exactMeta, 'Same.Name.2020.1080p.WEB-DL-GRP', 'PTP'),
+      true
+    );
+    assert.equal(
+      api.trackerSizeMatchesAnt(2_499_999_000, exactMeta, 'Same.Name.2020.1080p.WEB-DL-GRP', 'PTP'),
+      false
+    );
+
+    // Unit3D, AvistaZ, BHD, and HDB also reject mismatched sizes.
+    assert.equal(
+      api.unit3dMatchToResult(
+        'Aither',
+        'https://aither.cc',
+        {
+          id: '10',
+          attributes: {
+            name: 'Same.Name.2020.1080p.WEB-DL.mkv',
+            seeders: 5,
+            size: 1_000_000_000
+          }
+        },
+        exactMeta
+      ),
+      null
+    );
+    assert.equal(
+      api.avistazMatchToResult(
+        'AvistaZ',
+        {
+          file_name: 'Same Name 2020 1080p WEB-DL',
+          download: 'https://avistaz.to/dl/1',
+          seed: 5,
+          file_size: 1_000_000_000
+        },
+        exactMeta
+      ),
+      null
+    );
+
+    requestResponses = [
+      {
+        status: 200,
+        responseText: JSON.stringify({
+          results: [
+            {
+              name: 'Same.Name.2020.1080p.WEB-DL.mkv',
+              download_url: 'https://beyond-hd.me/dl/1',
+              seeders: 5,
+              size: 1_000_000_000
+            }
+          ]
+        })
+      },
+      {
+        status: 200,
+        responseText: JSON.stringify({
+          data: [
+            {
+              id: '22',
+              filename: 'Same.Name.2020.1080p.WEB-DL.mkv.torrent',
+              name: 'Same.Name.2020.1080p.WEB-DL.mkv',
+              seeders: 5,
+              size: 1_000_000_000
+            }
+          ]
+        })
+      }
+    ];
+    assert.equal(await api.searchBhd(exactMeta), null);
+    assert.equal(await api.searchHdb(exactMeta), null);
+  } finally {
+    configValues.clear();
+    for (const [key, value] of oldConfig) configValues.set(key, value);
   }
 });

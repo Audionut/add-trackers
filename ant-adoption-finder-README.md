@@ -1,6 +1,6 @@
 # ANT Adoption Finder Plus
 
-This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.3`.
+This README applies only to [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js), currently version `0.3.4`.
 
 The userscript scans ANT adoption listings, builds a saved multi-page view, filters and sorts the collected rows, and searches enabled trackers using the ANT filename and any tracker-specific metadata they require. It can also send matching torrents to qui, monitor their progress, mark rows as Grabbed or Ignored, and optionally complete the ANT adoption flow.
 
@@ -26,7 +26,7 @@ Use this method when replacing `ant-adoption-finder.user.js` and you want to ret
 3. Do not delete or uninstall that installed script.
 4. Click inside the source editor, select all of the old source, and replace it with the complete contents of [`ant-adoption-finder.user.js`](./ant-adoption-finder.user.js).
 5. Save the same installed script entry, normally with `Ctrl+S` or the editor's Save command.
-6. Confirm that its metadata header now shows version `0.3.3`.
+6. Confirm that its metadata header now shows version `0.3.4`.
 7. Make sure only one enabled copy of **ANT - Adoption cross-seed finder** is installed.
 8. Refresh the ANT adoption page and open **Settings** to verify the retained values.
 
